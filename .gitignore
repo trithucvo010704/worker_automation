@@ -1,0 +1,8 @@
+node_modules
+.idea
+profiles
+build
+dist
+.env
+.env.*
+!.env.example
