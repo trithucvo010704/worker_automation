@@ -1,209 +1,540 @@
-import {Page} from "puppeteer-core";
+import axios from "axios";
+import * as fs from "fs";
+import * as path from "path";
+import puppeteer from "puppeteer-core";
+import WebSocket from "ws";
 
+import {normalizeProfileDir, ProfileRegistry} from "./browser/profile-registry.js";
 import {BrowserActions} from "./brower.js";
-import {ChromeProcessor} from "./chrome.js";
-import PQueue from "p-queue";
-import puppeteer from "puppeteer";
-import {io, Socket} from "socket.io-client";
-import {ChildProcess} from "child_process";
-
-class AgentJobProxy {
-    protocol: string;
-    host: string;
-    port: string;
-    user: string;
-    passwd: string;
-}
-
-class AgentJobFlow {
-    normalized_flow: {
-        nodes: { [key: string]: any };
-        endNodeId: string;
-        startNodeId: string;
-    };
-}
-
-class AgentJobFlowNode {
-    name: string;
-    value: FlowNodeValue | null;
-    nodeType: string;
-    edges: string[];
-    id?: string;
-}
+import {normalizeFacebookPostUrl} from "./scanner/facebook-group-scanner.js";
 
 export class FlowNodeValue {
+    [key: string]: any;
     duration?: number;
     timeout?: number;
     url?: string;
     selector?: string;
     speed?: number;
     script?: string;
+    code?: string;
+    key?: string;
     text?: string;
     attribute?: string;
     target_selector?: string;
 }
 
-class AgentJob {
-    profile: { port: number, id: string, proxy: AgentJobProxy };
-    flow: AgentJobFlow;
-    id: string;
-}
+type WorkerConfig = {
+    backendUrl: string;
+    backendWsUrl: string;
+    workerToken: string;
+    backendDeviceId: string;
+    localDeviceUid: string;
+    deviceName?: string;
+};
 
-class AgentJobResult {
-    job: AgentJob;
-    result: any[];
-    result_status: boolean;
-    error_log: string;
-    node_error: any;
-}
+type PairPayload = {
+    backendUrl: string;
+    code: string;
+    deviceName?: string;
+    platform?: string;
+    appVersion?: string;
+};
 
-export class AgentJobRunner {
-    protected job: AgentJob;
-    protected job_result: AgentJobResult;
-    protected socket: Socket;
-    protected process: ChildProcess;
+type BackendJobMessage = {
+    event: string;
+    jobId: string;
+    type: string;
+    targetUrl: string;
+    content: string;
+    flow: any;
+    targetType?: string;
+    socialTargetId?: string;
+    campaignTargetId?: string;
+    profileId?: string;
+    profileDir?: string;
+};
 
-    constructor(socket: Socket, job: AgentJob) {
-        this.job = job;
-        this.socket = socket;
-        this.job_result = new AgentJobResult();
-        this.job_result.job = job;
-    }
+type FlowResult = {
+    status: number;
+    message: string;
+    screenshot?: string | null;
+    postedUrl?: string | null;
+    resultJson?: string | null;
+    node_error?: any;
+    domTree?: string | null;
+};
 
-    async runProcess() {
-        const port = +this.job.profile.port;
-        const profileId = this.job.profile.id;
-        const proxy = this.job.profile.proxy;
-        const proxyUrl = `${proxy.protocol}://${proxy.host}:${proxy.port}`;
-        this.process = await ChromeProcessor.run(`Profile ${profileId}`, port, proxyUrl);
-        const browser = await puppeteer.connect({
-            browserURL: `http://127.0.0.1:${port}`, defaultViewport: null
-        });
-        const page: Page = await browser.newPage();
-        await page.authenticate({
-            username: proxy.user,
-            password: proxy.passwd,
-        });
-        try {
-            await page.goto("https://www.browserscan.net/bot-detection", {
-                waitUntil: "networkidle2"
-            });
-            await this.executeWorkFlow(page);
-        } catch (e) {
-            this.job_result.result = null;
-            this.job_result.result_status = false;
-            this.job_result.error_log = e.message;
-            throw e;
-        } finally {
-            this.socket.emit('web_simulator:jobs:done', this.job_result);
-            await page.close();
-            await browser.disconnect();
+const CONFIG_PATH = path.resolve(process.cwd(), "worker-config.json");
+const DEVICE_ID_PATH = path.resolve(process.cwd(), "worker-device-id.txt");
+const WORKER_DATA_DIR = path.resolve(process.cwd(), "worker-chrome-data");
+const WORKER_PROFILE = "Default";
+
+export class WorkerConfigStore {
+    static getOrCreateLocalDeviceUid() {
+        if (fs.existsSync(DEVICE_ID_PATH)) {
+            return fs.readFileSync(DEVICE_ID_PATH, "utf8").trim();
         }
+        const uid = `datn-worker-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        fs.writeFileSync(DEVICE_ID_PATH, uid, "utf8");
+        return uid;
     }
 
-    async executeWorkFlow(page: Page) {
-        const workflow = this.job.flow.normalized_flow;
-        const startNodeId = workflow.startNodeId;
-        const endNodeId = workflow.endNodeId;
-        const nodes = workflow.nodes;
-
-        let cNodeId = startNodeId;
-        const actions = new BrowserActions(page);
-        const results = [];
-
-        while (cNodeId !== endNodeId) {
-            const node: AgentJobFlowNode = nodes[cNodeId];
-            try {
-                console.log(node.name, node.value);
-                const result = await actions[node.name](node.value);
-                results.push(result);
-                cNodeId = node.edges[0]
-            } catch (e) {
-                this.job_result.result = results;
-                this.job_result.result_status = false;
-                this.job_result.error_log = e.message;
-                node.id = cNodeId;
-                this.job_result.node_error = node;
-                break;
-            }
+    static load(): WorkerConfig | null {
+        if (!fs.existsSync(CONFIG_PATH)) {
+            return null;
         }
-        this.job_result.result = results;
-        this.job_result.result_status = true;
+        return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
     }
 
+    static save(config: WorkerConfig) {
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), "utf8");
+    }
+
+    static status() {
+        const config = this.load();
+        return {
+            paired: !!config?.workerToken,
+            backendUrl: config?.backendUrl,
+            backendWsUrl: config?.backendWsUrl,
+            backendDeviceId: config?.backendDeviceId,
+            localDeviceUid: config?.localDeviceUid ?? this.getOrCreateLocalDeviceUid(),
+            deviceName: config?.deviceName
+        };
+    }
 }
 
 export class AgentWorker {
-    protected socket: Socket;
-    protected queue: PQueue;
-    private readonly machineMac: string;
+    private static singleton: AgentWorker | null = null;
+    private ws: WebSocket | null = null;
+    private heartbeatTimer: NodeJS.Timeout | null = null;
+    private readonly config: WorkerConfig;
+    private readonly profiles = new ProfileRegistry();
 
-    constructor() {
-        const numProcess = parseInt(process.env.MAX_PROCESSOR || '4');
-        const interval = parseInt(process.env.INTERVAL_PROCESSOR || '1000');
-        this.queue = new PQueue({
-            concurrency: numProcess,
-            intervalCap: numProcess,
-            interval: interval
-        });
-        this.machineMac = process.env.MAC;
-        console.log("MAC_MACHINE: ", this.machineMac);
-
+    constructor(config?: WorkerConfig) {
+        const resolved = config ?? WorkerConfigStore.load();
+        if (!resolved?.workerToken) {
+            throw new Error("Worker has not been paired. Call POST /pair-worker first.");
+        }
+        this.config = resolved;
     }
 
-    stop() {
-        this.queue.clear();
-        if (!this.socket) {
-            return;
+    static async pairWithBackend(payload: PairPayload) {
+        if (!payload.backendUrl || !payload.code) {
+            throw new Error("backendUrl and code are required");
         }
-        this.socket.close();
-    }
-
-    async start() {
-        if (!this.machineMac) {
-            throw new Error("MAC not found");
-        }
-        const wsEndpoint = process.env.WS_ENDPOINT || 'http://127.0.0.1:3000';
-        this.socket = io(wsEndpoint, {
-            path: process.env.WS_PATH || "/web-simulator",
-            transports: ["websocket"],
-            timeout: 30000,
-            auth: {
-                token: `Bearer ${this.machineMac}`
-            },
-            reconnectionDelay: 10000,
-            reconnectionDelayMax: 20000,
-            reconnectionAttempts: 5,
-            reconnection: true
+        const backendUrl = payload.backendUrl.replace(/\/$/, "");
+        const localDeviceUid = WorkerConfigStore.getOrCreateLocalDeviceUid();
+        const response = await axios.post(`${backendUrl}/api/worker-devices/pair`, {
+            code: payload.code,
+            deviceId: localDeviceUid,
+            deviceName: payload.deviceName || process.env.COMPUTERNAME || "DATN Worker",
+            platform: payload.platform || process.platform,
+            appVersion: payload.appVersion || process.env.npm_package_version || "dev"
         });
-        this.socket.on('connect', () => {
-            console.log('Machine connected!');
-        });
-
-        this.socket.on("web_simulator:jobs:execute", (job: AgentJob) => {
-            this.queue.add(() => {
-                const runner = new AgentJobRunner(this.socket, job);
-                runner.runProcess().then(() => {
-                    console.log("done job - " + job.id);
-                });
-            });
-        });
-        this.socket.on("connect_error", (error: { message: any; }) => {
-            console.error(`connect_error: ${error.message}`);
-        });
-        this.socket.on('disconnect', () => {
-            console.log('Machine disconnected!');
-        });
+        const data = response.data?.data ?? response.data?.payload ?? response.data;
+        const config: WorkerConfig = {
+            backendUrl,
+            backendWsUrl: data.backendWsUrl || `${backendUrl}/ws/workers`,
+            workerToken: data.workerToken,
+            backendDeviceId: data.deviceId,
+            localDeviceUid,
+            deviceName: payload.deviceName
+        };
+        WorkerConfigStore.save(config);
+        return WorkerConfigStore.status();
     }
 
     static runInBackGround() {
+        if (AgentWorker.singleton) {
+            return AgentWorker.singleton;
+        }
         const worker = new AgentWorker();
+        AgentWorker.singleton = worker;
         worker.start().catch(console.error);
-        // Graceful shutdown
-        process.on('SIGINT', () => {
-            console.log('Shutting down worker...');
+
+        process.once("SIGINT", () => {
+            console.log("Shutting down worker...");
             worker.stop();
             process.exit(0);
         });
+        return worker;
+    }
+
+    async start() {
+        const wsUrl = this.buildWsUrl();
+        console.log(`[worker] Connecting to backend: ${wsUrl.replace(this.config.workerToken, "***")}`);
+        this.ws = new WebSocket(wsUrl, {
+            headers: {
+                Authorization: `Bearer ${this.config.workerToken}`
+            }
+        });
+
+        this.ws.on("open", () => {
+            console.log("[worker] Connected to backend");
+            this.send({event: "worker.heartbeat"});
+            this.reportProfileStatus().catch(console.error);
+            this.heartbeatTimer = setInterval(() => this.send({event: "worker.heartbeat"}), 15000);
+        });
+
+        this.ws.on("message", (raw) => {
+            this.handleMessage(raw.toString()).catch((error) => {
+                console.error("[worker] Message handling failed:", error);
+            });
+        });
+
+        this.ws.on("close", () => {
+            console.log("[worker] Disconnected from backend");
+            if (this.heartbeatTimer) {
+                clearInterval(this.heartbeatTimer);
+                this.heartbeatTimer = null;
+            }
+            setTimeout(() => {
+                if (AgentWorker.singleton === this) {
+                    this.start().catch(console.error);
+                }
+            }, 10000);
+        });
+
+        this.ws.on("error", (error) => {
+            console.error("[worker] WebSocket error:", error.message);
+        });
+    }
+
+    stop() {
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+        }
+        this.ws?.close();
+        this.ws = null;
+        this.profiles.stopAll().catch(console.error);
+        AgentWorker.singleton = null;
+    }
+
+    private async handleMessage(raw: string) {
+        const message = JSON.parse(raw);
+        if (message.event !== "worker.job.execute") {
+            return;
+        }
+        const job = message as BackendJobMessage;
+        const profileId = this.resolveProfileId(job);
+        if (!this.profiles.acquire(profileId)) {
+            await this.failJob(job.jobId, {message: `Worker profile ${profileId} đang bận, mỗi profile chỉ chạy 1 job tại một thời điểm`});
+            return;
+        }
+        try {
+            await this.progressJob(job.jobId, {status: "RUNNING", message: `Worker bắt đầu chạy job trên profile ${profileId}`});
+            const result = await this.executeFlow(job, profileId);
+            if (result.status === 1) {
+                await this.completeJob(job.jobId, {
+                    postedUrl: result.postedUrl,
+                    screenshotBase64: result.screenshot,
+                    message: result.message,
+                    resultJson: result.resultJson
+                });
+            } else {
+                await this.failJob(job.jobId, {
+                    message: result.message,
+                    screenshotBase64: result.screenshot,
+                    domTree: result.domTree,
+                    nodeId: result.node_error?.id,
+                    nodeError: result.node_error
+                });
+            }
+        } catch (error: any) {
+            await this.failJob(job.jobId, {message: error?.message || "Unknown worker error"});
+        } finally {
+            this.profiles.release(profileId);
+        }
+    }
+
+    private async executeFlow(job: BackendJobMessage, profileId = "default"): Promise<FlowResult> {
+        if (!job.flow?.normalized_flow) {
+            return {status: 0, message: "Missing flow.normalized_flow"};
+        }
+        this.validateJob(job);
+
+        const chromePath = process.env.CHROME_PATH
+            || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+
+        const runtimeProfile = this.resolveRuntimeProfile(job, profileId);
+        if (!fs.existsSync(runtimeProfile.userDataDir)) {
+            fs.mkdirSync(runtimeProfile.userDataDir, {recursive: true});
+        }
+        this.deleteChromeLocks(runtimeProfile.userDataDir);
+
+        let browser: any = null;
+        try {
+            browser = await puppeteer.launch({
+                executablePath: chromePath,
+                headless: false,
+                defaultViewport: null,
+                args: [
+                    `--user-data-dir=${runtimeProfile.userDataDir}`,
+                    `--profile-directory=${runtimeProfile.profileDirectory}`,
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-infobars",
+                    "--no-proxy-server"
+                ]
+            });
+
+            const pages = await browser.pages();
+            const page = pages.length > 0 ? pages[0] : await browser.newPage();
+            const workflow = job.flow.normalized_flow;
+            let cNodeId = workflow.startNodeId;
+            const actions = new BrowserActions(page);
+            const results: any[] = [];
+            let nodeError: any = null;
+            let errorLog: string | null = null;
+            let domTree: string | null = null;
+
+            while (cNodeId !== workflow.endNodeId) {
+                const node = workflow.nodes[cNodeId];
+                try {
+                    console.log(`[worker] Node: ${node.name}`, node.value);
+                    const handler = (actions as any)[node.name];
+                    if (typeof handler !== "function") {
+                        throw new Error(`Unsupported worker action: ${node.name}`);
+                    }
+                    const result = await handler.call(actions, node.value);
+                    results.push(result);
+                    cNodeId = node.edges[0];
+                } catch (error: any) {
+                    errorLog = error?.message || "Node execution failed";
+                    nodeError = {...node, id: cNodeId};
+                    const evidence = await this.captureEvidence(page);
+                    domTree = evidence.domTree;
+                    if (evidence.screenshot) {
+                        results.push(evidence.screenshot);
+                    }
+                    break;
+                }
+            }
+
+            const lastResult = results[results.length - 1];
+            const screenshot = typeof lastResult === "string" && lastResult.length > 1000 ? lastResult : null;
+            const postedUrl = await this.resolvePostedUrl(page, job);
+            const resultJson = this.extractResultJson(job, results);
+            const postState = await this.detectFacebookPostState(page);
+            await browser.close();
+
+            if (errorLog) {
+                return {status: 0, message: errorLog, node_error: nodeError, domTree, screenshot};
+            }
+            return {
+                status: 1,
+                message: postState === "PENDING_APPROVAL"
+                    ? "Flow executed successfully; Facebook group post may be pending approval"
+                    : "Flow executed successfully",
+                screenshot,
+                postedUrl,
+                resultJson
+            };
+        } catch (error: any) {
+            if (browser) {
+                try {
+                    await browser.close();
+                } catch (_) {
+                }
+            }
+            return {status: 0, message: error?.message || "Fatal worker error"};
+        }
+    }
+
+    private validateJob(job: BackendJobMessage) {
+        if (!job.targetUrl || !job.targetUrl.trim()) {
+            throw new Error("TARGET_URL_REQUIRED");
+        }
+        let parsed: URL;
+        try {
+            parsed = new URL(job.targetUrl);
+        } catch {
+            throw new Error("TARGET_URL_INVALID");
+        }
+        const host = parsed.hostname.toLowerCase();
+        const isFacebook = host === "facebook.com" || host === "www.facebook.com" || host.endsWith(".facebook.com");
+        if ((job.type || "").startsWith("FACEBOOK") && !isFacebook) {
+            throw new Error("FACEBOOK_TARGET_URL_REQUIRED");
+        }
+        const targetType = (job.targetType || this.inferFacebookTargetType(job.targetUrl)).toUpperCase();
+        if (targetType === "GROUP" && !this.isFacebookGroupUrl(job.targetUrl)) {
+            throw new Error("FACEBOOK_GROUP_URL_INVALID");
+        }
+    }
+
+    private resolveProfileId(job: BackendJobMessage) {
+        const profileId = (job.profileId || "default").trim();
+        return profileId || "default";
+    }
+
+    private resolveRuntimeProfile(job: BackendJobMessage, profileId: string) {
+        if (profileId === "default") {
+            return {
+                userDataDir: WORKER_DATA_DIR,
+                profileDirectory: WORKER_PROFILE
+            };
+        }
+        const profileDir = normalizeProfileDir(profileId, job.profileDir);
+        return {
+            userDataDir: path.join(WORKER_DATA_DIR, "profiles", profileDir),
+            profileDirectory: "Default"
+        };
+    }
+
+    private inferFacebookTargetType(targetUrl: string) {
+        return this.isFacebookGroupUrl(targetUrl) ? "GROUP" : "CUSTOM";
+    }
+
+    private isFacebookGroupUrl(targetUrl: string) {
+        try {
+            const parsed = new URL(targetUrl);
+            return /^\/groups\/[^/]+\/?/.test(parsed.pathname);
+        } catch {
+            return false;
+        }
+    }
+
+    private async resolvePostedUrl(page: any, job: BackendJobMessage): Promise<string> {
+        if (job.type !== "FACEBOOK_POST") {
+            return job.targetUrl;
+        }
+        const currentUrl = normalizeFacebookPostUrl(page.url());
+        if (this.looksLikeFacebookPostUrl(currentUrl)) {
+            return currentUrl;
+        }
+
+        const groupId = this.extractGroupIdentifier(job.targetUrl);
+        const hrefs: string[] = await page.evaluate(() => {
+            return Array.from(document.querySelectorAll("a[href]"))
+                .map(anchor => (anchor as HTMLAnchorElement).href)
+                .filter(Boolean);
+        }).catch(() => [] as string[]);
+
+        const candidates: string[] = Array.from(new Set<string>(
+            hrefs
+                .map(href => normalizeFacebookPostUrl(href))
+                .filter((href): href is string => !!href && this.looksLikeFacebookPostUrl(href))
+        ));
+        const sameGroup = groupId
+            ? candidates.find(url => url.includes(`/groups/${groupId}/`))
+            : null;
+        return sameGroup || candidates[0] || job.targetUrl;
+    }
+
+    private looksLikeFacebookPostUrl(url: string | null) {
+        if (!url) return false;
+        return /\/groups\/[^/]+\/posts\/[^/?#]+\/?$|\/permalink\/[^/?#]+\/?$|story_fbid=|[?&]set=gm\./.test(url);
+    }
+
+    private extractGroupIdentifier(targetUrl: string) {
+        try {
+            const parsed = new URL(targetUrl);
+            return parsed.pathname.match(/^\/groups\/([^/]+)/)?.[1] || null;
+        } catch {
+            return null;
+        }
+    }
+
+    private extractResultJson(job: BackendJobMessage, results: any[]) {
+        if (job.type !== "FACEBOOK_GROUP_SCAN") {
+            return null;
+        }
+        try {
+            const scanResult = [...results].reverse().find(result =>
+                result && typeof result === "object" && !Array.isArray(result)
+                && ("posts" in result || "collected_count" in result)
+            );
+            return JSON.stringify(scanResult || results);
+        } catch {
+            return null;
+        }
+    }
+
+    private async detectFacebookPostState(page: any) {
+        const text = await page.evaluate(() => document.body?.innerText || "").catch(() => "");
+        const normalized = String(text).toLowerCase();
+        if (/(pending approval|awaiting approval|đang chờ phê duyệt|chờ quản trị viên phê duyệt)/i.test(normalized)) {
+            return "PENDING_APPROVAL";
+        }
+        return "POSTED_OR_UNKNOWN";
+    }
+
+    private async captureEvidence(page: any) {
+        try {
+            const domTree = await page.evaluate(() => {
+                const targetElement = document.querySelector('div[role="dialog"]') || document.body;
+                const clone = targetElement.cloneNode(true) as HTMLElement;
+                ["svg", "script", "style", "noscript", "canvas", "iframe", "video", "audio"].forEach(tag => {
+                    clone.querySelectorAll(tag).forEach(el => el.remove());
+                });
+                return clone.outerHTML;
+            });
+            const screenshot = await page.screenshot({encoding: "base64", fullPage: false});
+            return {domTree, screenshot};
+        } catch (error) {
+            console.error("[worker] Failed to capture evidence:", error);
+            return {domTree: null, screenshot: null};
+        }
+    }
+
+    private async progressJob(jobId: string, payload: any) {
+        await this.postWorker(`/api/worker/jobs/${jobId}/progress`, payload);
+    }
+
+    private async completeJob(jobId: string, payload: any) {
+        await this.postWorker(`/api/worker/jobs/${jobId}/complete`, payload);
+    }
+
+    private async failJob(jobId: string, payload: any) {
+        await this.postWorker(`/api/worker/jobs/${jobId}/fail`, payload);
+    }
+
+    private async postWorker(pathname: string, payload: any) {
+        await axios.post(`${this.config.backendUrl}${pathname}`, payload, {
+            headers: {
+                Authorization: `Bearer ${this.config.workerToken}`
+            },
+            timeout: 30000
+        });
+    }
+
+    private async reportProfileStatus() {
+        const profilePath = path.join(WORKER_DATA_DIR, WORKER_PROFILE);
+        const hasCookies = [
+            path.join(profilePath, "Cookies"),
+            path.join(profilePath, "Network", "Cookies")
+        ].some((cookiePath) => fs.existsSync(cookiePath));
+        await this.postWorker("/api/worker/profile-status", {
+            profileReady: hasCookies,
+            message: hasCookies
+                ? "Worker profile ready"
+                : "Worker profile needs Facebook login. Call local POST /setup-profile first."
+        });
+    }
+
+    private send(payload: any) {
+        if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify(payload));
+        }
+    }
+
+    private buildWsUrl() {
+        let wsBase = this.config.backendWsUrl || `${this.config.backendUrl}/ws/workers`;
+        wsBase = wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
+        const sep = wsBase.includes("?") ? "&" : "?";
+        return `${wsBase}${sep}token=${encodeURIComponent(this.config.workerToken)}`;
+    }
+
+    private deleteChromeLocks(userDataDir = WORKER_DATA_DIR) {
+        for (const lockName of ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+            const lockPath = path.join(userDataDir, lockName);
+            try {
+                if (fs.existsSync(lockPath)) {
+                    fs.unlinkSync(lockPath);
+                }
+            } catch (_) {
+            }
+        }
     }
 }

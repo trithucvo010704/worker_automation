@@ -1,35 +1,29 @@
-import puppeteer from "puppeteer";
+import puppeteer from "puppeteer-core";
 import {generateMac, sleepTimeout} from "../shared/utils.js";
 import express from 'express';
 import cors from 'cors';
+import * as fs from 'fs';
+import * as path from 'path';
 
 import {ChromeProcessor} from "./chrome.js";
-import {AgentWorker} from "./worker";
+import {AgentWorker, WorkerConfigStore} from "./worker.js";
+import {BrowserActions} from "./brower.js";
 
 const app = express();
-const port = 5000;
+const port = 3000;
 const corsOptions = {
-    origin: '*', optionsSuccessStatus: 200 // Some legacy browsers (IE11, various SmartTVs) choke on 204
+    origin: '*', optionsSuccessStatus: 200
 };
 
 app.use(cors(corsOptions));
-app.use(express.json());
+app.use(express.json({limit: '10mb'}));
 
 app.get('/get_mac', (req, res) => {
     let mac = process.env.MAC;
     if (!mac) {
-        res.status(400).json({
-            message: 'MAC does not exist',
-            status: 0,
-        });
+        res.status(400).json({message: 'MAC does not exist', status: 0});
     } else {
-        res.json({
-            data: {
-                value: mac
-            },
-            message: 'MAC exists',
-            status: 1,
-        });
+        res.json({data: {value: mac}, message: 'MAC exists', status: 1});
     }
 });
 
@@ -37,18 +31,9 @@ app.post('/set_mac', (req, res) => {
     try {
         let mac = generateMac(req.body.mac);
         AgentWorker.runInBackGround();
-        res.json({
-            data: {
-                value: mac
-            },
-            message: 'MAC created',
-            status: 1,
-        });
+        res.json({data: {value: mac}, message: 'MAC created', status: 1});
     } catch (e) {
-        res.status(400).json({
-            message: e.message,
-            status: 0,
-        });
+        res.status(400).json({message: e.message, status: 0});
     }
 });
 
@@ -67,22 +52,234 @@ app.post('/open_profile', async (req, res) => {
             browserURL: `http://127.0.0.1:${port}`, defaultViewport: null
         });
         const page = await browser.newPage();
-        await page.authenticate({
-            username: proxy['user'], password: proxy['passwd']
-        });
-        await page.goto("https://www.browserscan.net/bot-detection", {
-            waitUntil: "networkidle2"
-        });
-        res.json({
-            status: 1,
-            message: "Successfully"
-        });
+        await page.authenticate({username: proxy['user'], password: proxy['passwd']});
+        await page.goto("https://www.browserscan.net/bot-detection", {waitUntil: "networkidle2"});
+        res.json({status: 1, message: "Successfully"});
     } catch (err) {
         console.error(err);
-        res.json({
-            status: 0,
-            message: "Failed"
+        res.json({status: 0, message: "Failed"});
+    }
+});
+
+app.get('/health', (req, res) => {
+    res.json({status: 1, message: 'Worker is healthy', uptime: process.uptime()});
+});
+
+app.get('/pair-status', (req, res) => {
+    res.json({status: 1, data: WorkerConfigStore.status()});
+});
+
+app.post('/pair-worker', async (req, res) => {
+    try {
+        const status = await AgentWorker.pairWithBackend(req.body);
+        res.json({status: 1, message: 'Worker paired successfully', data: status});
+    } catch (e) {
+        res.status(400).json({status: 0, message: e.message});
+    }
+});
+
+app.post('/connect-worker', async (req, res) => {
+    try {
+        AgentWorker.runInBackGround();
+        res.json({status: 1, message: 'Worker backend connection started', data: WorkerConfigStore.status()});
+    } catch (e) {
+        res.status(400).json({status: 0, message: e.message});
+    }
+});
+
+// ========================================
+// Worker profile directory — RIÊNG cho Agent 2
+// Không dùng chung Chrome User Data gốc (tránh lock conflict)
+// Lần đầu: mở Chrome → login FB thủ công → cookie tự lưu
+// Các lần sau: tái dùng profile đã login
+// ========================================
+const WORKER_DATA_DIR = path.resolve(process.cwd(), 'worker-chrome-data');
+const WORKER_PROFILE = 'Default';
+
+/**
+ * Kiểm tra worker profile đã được setup chưa (đã login FB)
+ */
+app.get('/worker-profile-status', (req, res) => {
+    const profilePath = path.join(WORKER_DATA_DIR, WORKER_PROFILE);
+    const exists = fs.existsSync(profilePath);
+    const cookiePaths = [
+        path.join(profilePath, 'Cookies'),
+        path.join(profilePath, 'Network', 'Cookies')
+    ];
+    const cookiePath = cookiePaths.find((candidate) => fs.existsSync(candidate));
+    const hasCookies = Boolean(cookiePath);
+    res.json({
+        status: 1,
+        pairing: WorkerConfigStore.status(),
+        profilePath: WORKER_DATA_DIR,
+        profileExists: exists,
+        hasCookies: hasCookies,
+        cookiePath,
+        message: hasCookies
+            ? 'Worker profile ready (has cookies)'
+            : 'Worker profile needs Facebook login. Call POST /setup-profile first.'
+    });
+});
+
+/**
+ * Mở Chrome với worker profile để login Facebook thủ công.
+ * Gọi 1 lần duy nhất. Sau khi login xong, đóng Chrome bình thường.
+ */
+app.post('/setup-profile', async (req, res) => {
+    const chromePath = process.env.CHROME_PATH
+        || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+
+    // Đảm bảo thư mục tồn tại
+    if (!fs.existsSync(WORKER_DATA_DIR)) {
+        fs.mkdirSync(WORKER_DATA_DIR, {recursive: true});
+    }
+
+    try {
+        const browser = await puppeteer.launch({
+            executablePath: chromePath,
+            headless: false,
+            defaultViewport: null,
+            args: [
+                `--user-data-dir=${WORKER_DATA_DIR}`,
+                `--profile-directory=${WORKER_PROFILE}`,
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--disable-infobars',
+                '--no-proxy-server'
+            ]
         });
+
+        // Mở Facebook cho user login
+        const pages = await browser.pages();
+        const page = pages[0] || await browser.newPage();
+        await page.goto('https://www.facebook.com', {waitUntil: 'networkidle2', timeout: 30000});
+
+        res.json({
+            status: 1,
+            message: 'Chrome opened with worker profile. Please login to Facebook manually, then CLOSE Chrome when done. Cookies will be saved.'
+        });
+
+        // Đợi browser đóng (user tự đóng sau khi login)
+        browser.on('disconnected', () => {
+            console.log('[setup-profile] Chrome closed. Worker profile saved.');
+        });
+    } catch (err) {
+        console.error('[setup-profile] Error:', err);
+        res.json({status: 0, message: err.message});
+    }
+});
+
+/**
+ * Execute Flow — Agent 2 (Social Poster) gọi từ Spring Boot.
+ * Dùng worker profile riêng (đã login FB sẵn).
+ */
+app.post('/execute-flow', async (req, res) => {
+    const {flow} = req.body;
+
+    if (!flow || !flow.normalized_flow) {
+        return res.status(400).json({
+            status: 0,
+            message: 'Missing flow.normalized_flow in request body'
+        });
+    }
+
+    const chromePath = process.env.CHROME_PATH
+        || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+
+    console.log(`[execute-flow] Starting with worker profile: ${WORKER_DATA_DIR}`);
+
+    // Xóa lock files trước khi launch
+    for (const lockName of ['lockfile', 'SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+        const lockPath = path.join(WORKER_DATA_DIR, lockName);
+        try { if (fs.existsSync(lockPath)) { fs.unlinkSync(lockPath); console.log(`[execute-flow] Deleted: ${lockName}`); } } catch (_) {}
+    }
+
+    let browser = null;
+
+    try {
+        browser = await puppeteer.launch({
+            executablePath: chromePath,
+            headless: false,
+            defaultViewport: null,
+            args: [
+                `--user-data-dir=${WORKER_DATA_DIR}`,
+                `--profile-directory=${WORKER_PROFILE}`,
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--disable-infobars',
+                '--no-proxy-server'
+            ]
+        });
+
+        const pages = await browser.pages();
+        const page = pages.length > 0 ? pages[0] : await browser.newPage();
+        console.log(`[execute-flow] Chrome launched, starting flow...`);
+
+        // Execute flow
+        const workflow = flow.normalized_flow;
+        let cNodeId = workflow.startNodeId;
+        const actions = new BrowserActions(page);
+        const results: any[] = [];
+        let errorLog = null;
+        let nodeError = null;
+
+        let domTree = null;
+
+        while (cNodeId !== workflow.endNodeId) {
+            const node = workflow.nodes[cNodeId];
+            try {
+                console.log(`[execute-flow] Node: ${node.name}`, node.value);
+                const result = await actions[node.name](node.value);
+                results.push(result);
+                cNodeId = node.edges[0];
+            } catch (e) {
+                errorLog = e.message;
+                nodeError = {...node, id: cNodeId};
+                console.error(`[execute-flow] ❌ Error at node ${cNodeId}: ${e.message}`);
+                
+                // Thu thập bằng chứng cho Agent 3 (Vision) chẩn đoán lỗi
+                try {
+                    console.log(`[execute-flow] 📸 Capturing error snapshot & DOM tree for Vision Agent...`);
+                    domTree = await page.evaluate(() => {
+                        let targetElement = document.querySelector('div[role="dialog"]') || document.body;
+                        let clone = targetElement.cloneNode(true) as HTMLElement;
+                        
+                        const junkSelectors = ['svg', 'script', 'style', 'noscript', 'canvas', 'iframe', 'video', 'audio'];
+                        junkSelectors.forEach(tag => {
+                            const elements = clone.querySelectorAll(tag);
+                            elements.forEach(el => el.remove());
+                        });
+                        
+                        return clone.outerHTML;
+                    });
+                    const stuckScreenshot = await page.screenshot({ encoding: 'base64', fullPage: false });
+                    results.push(stuckScreenshot);
+                } catch (snapErr) {
+                    console.error(`[execute-flow] Failed to capture snapshot:`, snapErr);
+                }
+                break;
+            }
+        }
+
+        let screenshot = null;
+        const lastResult = results[results.length - 1];
+        if (typeof lastResult === 'string' && lastResult.length > 1000) {
+            screenshot = lastResult;
+        }
+
+        await browser.close();
+
+        if (errorLog) {
+            console.log(`[execute-flow] ❌ Flow failed at node: ${nodeError?.name}`);
+            res.json({status: 0, message: errorLog, node_error: nodeError, result: results, domTree});
+        } else {
+            console.log(`[execute-flow] ✅ Flow completed successfully`);
+            res.json({status: 1, message: 'Flow executed successfully', screenshot, result: results});
+        }
+    } catch (err) {
+        console.error(`[execute-flow] ❌ Fatal error:`, err);
+        if (browser) try { await browser.close(); } catch (_) {}
+        res.json({status: 0, message: err.message || 'Unknown error'});
     }
 });
 
@@ -90,6 +287,6 @@ app.post('/open_profile', async (req, res) => {
 export const runHttpServer = () => {
     app.listen(port, () => {
         console.log(`Machine app listening on port ${port}`);
+        console.log(`Worker profile dir: ${WORKER_DATA_DIR}`);
     });
 }
-
