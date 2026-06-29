@@ -21,7 +21,15 @@ export class ChromeProcessor {
             'reg query "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe" /ve',
             {encoding: 'utf8'}
         ).match(/REG_SZ\s+(.+)/)[1];
-        const cmd = `"${chromePath}" --remote-debugging-port=${port} --proxy-server=${proxyServer} --user-data-dir="${process.cwd()}/profiles" --profile-directory="${profileDir}" --no-default-browser-check --no-first-run --disable-infobars --origin-trial-disabled-features="CanvasTextNg|WebAssemblyCustomDescriptors" --flag-switches-begin --flag-switches-end`;
+
+        // Dùng Chrome User Data thật (có cookie FB đã login)
+        // Mặc định: %LOCALAPPDATA%\Google\Chrome\User Data
+        const userDataDir = process.env.CHROME_USER_DATA_DIR
+            || process.env.LOCALAPPDATA + '\\Google\\Chrome\\User Data';
+
+        const proxyArg = proxyServer ? `--proxy-server=${proxyServer}` : '';
+        const cmd = `"${chromePath}" --remote-debugging-port=${port} ${proxyArg} --user-data-dir="${userDataDir}" --profile-directory="${profileDir}" --no-default-browser-check --no-first-run --disable-infobars --origin-trial-disabled-features="CanvasTextNg|WebAssemblyCustomDescriptors" --flag-switches-begin --flag-switches-end`;
+        console.log(`[Chrome] Launching: profile=${profileDir}, port=${port}, userDataDir=${userDataDir}`);
         return exec(cmd);
     }
 
