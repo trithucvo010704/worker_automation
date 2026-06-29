@@ -1,5 +1,6 @@
 import {Page} from "puppeteer-core";
 import {sleepTimeout} from "../shared/utils.js";
+import {scanFacebookGroupPosts} from "./scanner/facebook-group-scanner.js";
 import {FlowNodeValue} from "./worker.js";
 
 export class BrowserActions {
@@ -37,6 +38,20 @@ export class BrowserActions {
         return true;
     }
 
+    async scan_facebook_group_posts(value: FlowNodeValue) {
+        console.log('BrowserActions - scan_facebook_group_posts');
+        await this.waitForPageSettled();
+        try {
+            return await scanFacebookGroupPosts(this.page, value as any);
+        } catch (error: any) {
+            if (!this.isNavigationContextError(error)) {
+                throw error;
+            }
+            await this.waitForPageSettled();
+            return await scanFacebookGroupPosts(this.page, value as any);
+        }
+    }
+
     async click_element(value: FlowNodeValue) {
         console.log('BrowserActions - click_element');
         const selector = value.selector;
@@ -60,6 +75,69 @@ export class BrowserActions {
 
         console.log(`BrowserActions - click_element thành công: ${selector}`);
         return true;
+    }
+
+    async click_facebook_post_button(value: FlowNodeValue) {
+        console.log('BrowserActions - click_facebook_post_button');
+        const timeoutMs = (value.timeout ?? 15) * 1000;
+        const selector = value.selector;
+        const labels = (value.labels || ['Đăng', 'Post', 'Publish']).map(String);
+        const startedAt = Date.now();
+
+        while (Date.now() - startedAt < timeoutMs) {
+            if (selector) {
+                const element = await this.page.$(selector).catch(() => null);
+                if (element && await this.isVisibleAndEnabled(element)) {
+                    await this.clickElementHandle(element, selector);
+                    console.log(`BrowserActions - click_facebook_post_button thành công bằng selector: ${selector}`);
+                    return true;
+                }
+            }
+
+            const buttons = await this.page.$$(
+                "div[role='dialog'] [role='button'], div[role='dialog'] button, div[role='dialog'] [aria-label]"
+            );
+            for (const button of buttons) {
+                const meta = await button.evaluate((el: Element, expectedLabels: string[]) => {
+                    const normalize = (value: string | null | undefined) => String(value || '')
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .trim()
+                        .toLowerCase();
+                    const target = el as HTMLElement;
+                    const rect = target.getBoundingClientRect();
+                    const style = window.getComputedStyle(target);
+                    const raw = [
+                        target.getAttribute('aria-label'),
+                        target.getAttribute('title'),
+                        target.innerText,
+                        target.textContent
+                    ].filter(Boolean).join(' ');
+                    const text = normalize(raw);
+                    const matches = expectedLabels
+                        .map(normalize)
+                        .some(label => label && (text === label || text.includes(label)));
+                    const disabled = !!target.closest('[aria-disabled="true"], [disabled]')
+                        || target.getAttribute('aria-disabled') === 'true'
+                        || target.hasAttribute('disabled');
+                    const visible = rect.width > 0
+                        && rect.height > 0
+                        && style.display !== 'none'
+                        && style.visibility !== 'hidden';
+                    return {matches, disabled, visible, raw};
+                }, labels).catch(() => ({matches: false, disabled: true, visible: false, raw: ''}));
+
+                if (meta.matches && meta.visible && !meta.disabled) {
+                    await this.clickElementHandle(button, meta.raw || 'Facebook post button');
+                    console.log(`BrowserActions - click_facebook_post_button thành công: ${meta.raw}`);
+                    return true;
+                }
+            }
+
+            await sleepTimeout(500);
+        }
+
+        throw new Error("Không tìm thấy nút Đăng/Post trong Facebook dialog");
     }
 
     async scroll_by_duration(value: FlowNodeValue) {
@@ -103,7 +181,8 @@ export class BrowserActions {
 
     async execute_script(value: FlowNodeValue) {
         console.log('BrowserActions - execute_script');
-        const script = value.script;
+        const script = value.code ?? value.script;
+        if (!script) throw new Error('execute_script cần value.code hoặc value.script');
         return await this.page.evaluate(script);
     }
 
@@ -130,6 +209,14 @@ export class BrowserActions {
                 await this.page.keyboard.type(char);
             }
         }
+        return true;
+    }
+
+    async press_key(value: FlowNodeValue) {
+        console.log('BrowserActions - press_key');
+        const key = value.key || 'Escape';
+        await this.page.keyboard.press(key as any);
+        await this.randomSleep(200, 500);
         return true;
     }
 
@@ -256,4 +343,123 @@ export class BrowserActions {
             await this.randomSleep(timeoutMs);
         }
     }
+
+    /**
+     * Chụp screenshot trang hiện tại (Agent 2 - Social Poster).
+     * Trả về base64 string.
+     */
+    async take_screenshot(value: FlowNodeValue) {
+        console.log('BrowserActions - take_screenshot');
+        return await this.page.screenshot({
+            encoding: 'base64',
+            fullPage: false
+        });
+    }
+
+    /**
+     * Paste nội dung từ clipboard nhanh (Agent 2 - Social Poster).
+     * Dùng cho body content dài (tránh type từng ký tự mất 4 phút).
+     * Strategy C: type hook line (human-like) + clipboard paste body (nhanh).
+     */
+    async clipboard_paste(value: FlowNodeValue) {
+        console.log('BrowserActions - clipboard_paste');
+        const selector = value.selector;
+        const text = value.text;
+        const timeout = (value.timeout ?? 5) * 1000;
+
+        // Đảm bảo element đã sẵn sàng
+        await this.page.waitForSelector(selector, {visible: true, timeout: timeout});
+        await this.page.focus(selector);
+
+        // Inject text vào clipboard và paste
+        await this.page.evaluate(async (t: string) => {
+            await navigator.clipboard.writeText(t);
+        }, text);
+
+        await this.randomSleep(200, 500);
+
+        await this.page.keyboard.down('Control');
+        await this.page.keyboard.press('KeyV');
+        await this.page.keyboard.up('Control');
+
+        await this.randomSleep(300, 800);
+        console.log(`BrowserActions - clipboard_paste done: ${text.length} chars`);
+        return true;
+    }
+
+    /**
+     * Chờ một element xuất hiện trên trang (Agent 2 - Social Poster).
+     */
+    async wait_for_selector(value: FlowNodeValue) {
+        console.log('BrowserActions - wait_for_selector');
+        const selector = value.selector;
+        const timeout = (value.timeout ?? 10) * 1000;
+        const element = await this.page.waitForSelector(selector, {visible: true, timeout: timeout});
+        return !!element;
+    }
+
+    private async waitForPageSettled() {
+        await this.page.waitForFunction(
+            () => document.readyState === "interactive" || document.readyState === "complete",
+            {timeout: 10000}
+        ).catch(() => {});
+        const pageAny = this.page as any;
+        if (typeof pageAny.waitForNetworkIdle === "function") {
+            await pageAny.waitForNetworkIdle({idleTime: 1000, timeout: 10000}).catch(() => {});
+        } else {
+            await sleepTimeout(1000);
+        }
+        await this.waitForStableUrl(15000, 2000);
+    }
+
+    private isNavigationContextError(error: any): boolean {
+        const message = String(error?.message || error || "");
+        return /Execution context was destroyed|Cannot find context|navigation/i.test(message);
+    }
+
+    private async waitForStableUrl(timeoutMs: number, stableMs: number): Promise<void> {
+        const startedAt = Date.now();
+        let lastUrl = this.page.url();
+        let lastChangedAt = Date.now();
+
+        while (Date.now() - startedAt < timeoutMs) {
+            await sleepTimeout(250);
+            const currentUrl = this.page.url();
+            if (currentUrl !== lastUrl) {
+                lastUrl = currentUrl;
+                lastChangedAt = Date.now();
+                continue;
+            }
+            if (Date.now() - lastChangedAt >= stableMs) return;
+        }
+    }
+
+    private async clickElementHandle(element: any, description: string) {
+        const box = await element.boundingBox();
+        if (!box) throw new Error(`Phần tử không hiển thị trên layout: ${description}`);
+
+        const x = box.x + box.width * (0.2 + Math.random() * 0.6);
+        const y = box.y + box.height * (0.2 + Math.random() * 0.6);
+        await this.page.mouse.move(x, y, {steps: Math.floor(Math.random() * 10) + 5});
+        await this.randomSleep(100, 400);
+        await this.page.mouse.down();
+        await this.randomSleep(50, 150);
+        await this.page.mouse.up();
+    }
+
+    private async isVisibleAndEnabled(element: any) {
+        return await element.evaluate((el: Element) => {
+            const target = el as HTMLElement;
+            const rect = target.getBoundingClientRect();
+            const style = window.getComputedStyle(target);
+            return rect.width > 0
+                && rect.height > 0
+                && style.display !== 'none'
+                && style.visibility !== 'hidden'
+                && target.getAttribute('aria-disabled') !== 'true'
+                && !target.hasAttribute('disabled')
+                && !target.closest('[aria-disabled="true"], [disabled]');
+        }).catch(() => false);
+    }
+
 }
