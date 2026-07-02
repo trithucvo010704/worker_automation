@@ -67,13 +67,52 @@ export function validateBackendUrl(backendUrl: string) {
 }
 
 export function assertSafeFlow(flow: any) {
-    const nodes = flow?.normalized_flow?.nodes;
+    const workflow = flow?.normalized_flow;
+    const nodes = workflow?.nodes;
     if (!nodes || typeof nodes !== 'object') {
         throw new Error('Missing flow.normalized_flow.nodes');
+    }
+    if (Object.keys(nodes).length === 0) {
+        throw new Error('flow.normalized_flow.nodes must not be empty');
+    }
+    if (!workflow.startNodeId || !workflow.endNodeId) {
+        throw new Error('flow.normalized_flow.startNodeId and endNodeId are required');
+    }
+    if (!nodes[workflow.startNodeId]) {
+        throw new Error('flow.normalized_flow.startNodeId does not exist in nodes');
+    }
+    if (!nodes[workflow.endNodeId]) {
+        throw new Error('flow.normalized_flow.endNodeId does not exist in nodes');
     }
     const unsafeNode = Object.values(nodes).find((node: any) => node?.name === 'execute_script');
     if (unsafeNode) {
         throw new Error('execute_script is disabled for network-delivered flows');
+    }
+    for (const [nodeId, node] of Object.entries(nodes)) {
+        const current = node as any;
+        if (!current || typeof current !== 'object' || typeof current.name !== 'string') {
+            throw new Error(`Invalid workflow node: ${nodeId}`);
+        }
+        if (!Array.isArray(current.edges)) {
+            throw new Error(`Workflow node ${nodeId} edges must be an array`);
+        }
+        if (nodeId !== workflow.endNodeId && current.edges.length === 0) {
+            throw new Error(`Workflow node ${nodeId} must point to the next node`);
+        }
+        for (const edge of current.edges) {
+            if (!nodes[edge]) {
+                throw new Error(`Workflow node ${nodeId} points to missing node ${edge}`);
+            }
+        }
+    }
+    const visited = new Set<string>();
+    let cursor = workflow.startNodeId;
+    while (cursor !== workflow.endNodeId) {
+        if (visited.has(cursor)) {
+            throw new Error('Workflow first-edge path contains a loop');
+        }
+        visited.add(cursor);
+        cursor = nodes[cursor].edges[0];
     }
 }
 
@@ -303,7 +342,11 @@ app.post('/execute-flow', requireLocalToken, async (req, res) => {
             const node = workflow.nodes[cNodeId];
             try {
                 console.log(`[execute-flow] Node: ${node.name}`, node.value);
-                const result = await actions[node.name](node.value);
+                const handler = (actions as any)[node.name];
+                if (typeof handler !== 'function') {
+                    throw new Error(`Unsupported worker action: ${node.name}`);
+                }
+                const result = await handler.call(actions, node.value);
                 results.push(result);
                 cNodeId = node.edges[0];
             } catch (e) {

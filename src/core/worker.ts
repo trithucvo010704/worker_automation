@@ -382,9 +382,47 @@ export class AgentWorker {
         if (!nodes || typeof nodes !== "object") {
             throw new Error("WORKFLOW_NODES_REQUIRED");
         }
+        if (Object.keys(nodes).length === 0) {
+            throw new Error("WORKFLOW_NODES_EMPTY");
+        }
+        if (!workflow.startNodeId || !workflow.endNodeId) {
+            throw new Error("WORKFLOW_START_END_REQUIRED");
+        }
+        if (!nodes[workflow.startNodeId]) {
+            throw new Error("WORKFLOW_START_NODE_NOT_FOUND");
+        }
+        if (!nodes[workflow.endNodeId]) {
+            throw new Error("WORKFLOW_END_NODE_NOT_FOUND");
+        }
         const unsafe = Object.values(nodes).find((node: any) => node?.name === "execute_script");
         if (unsafe) {
             throw new Error("EXECUTE_SCRIPT_DISABLED_FOR_WORKER_JOBS");
+        }
+        for (const [nodeId, node] of Object.entries(nodes)) {
+            const current = node as any;
+            if (!current || typeof current !== "object" || typeof current.name !== "string") {
+                throw new Error(`WORKFLOW_NODE_INVALID:${nodeId}`);
+            }
+            if (!Array.isArray(current.edges)) {
+                throw new Error(`WORKFLOW_NODE_EDGES_INVALID:${nodeId}`);
+            }
+            if (nodeId !== workflow.endNodeId && current.edges.length === 0) {
+                throw new Error(`WORKFLOW_NODE_NEXT_REQUIRED:${nodeId}`);
+            }
+            for (const edge of current.edges) {
+                if (!nodes[edge]) {
+                    throw new Error(`WORKFLOW_NODE_EDGE_MISSING:${nodeId}:${edge}`);
+                }
+            }
+        }
+        const visited = new Set<string>();
+        let cursor = workflow.startNodeId;
+        while (cursor !== workflow.endNodeId) {
+            if (visited.has(cursor)) {
+                throw new Error("WORKFLOW_FIRST_EDGE_LOOP");
+            }
+            visited.add(cursor);
+            cursor = nodes[cursor].edges[0];
         }
     }
 

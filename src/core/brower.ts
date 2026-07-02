@@ -186,6 +186,16 @@ export class BrowserActions {
         return await this.page.evaluate(script);
     }
 
+    async open_facebook_post_box(value: FlowNodeValue) {
+        console.log('BrowserActions - open_facebook_post_box');
+        const script = value.code ?? value.script;
+        if (!script) throw new Error('open_facebook_post_box cần value.code hoặc value.script');
+        this.assertFacebookOpenBoxScript(script);
+        return await this.page.evaluate((source: string) => {
+            return Function(source)();
+        }, script);
+    }
+
     async enter_input(value: FlowNodeValue) {
         console.log('BrowserActions - scroll_by_duration');
 
@@ -460,6 +470,19 @@ export class BrowserActions {
                 && !target.hasAttribute('disabled')
                 && !target.closest('[aria-disabled="true"], [disabled]');
         }).catch(() => false);
+    }
+
+    private assertFacebookOpenBoxScript(script: string) {
+        const source = String(script || '').trim();
+        if (source.length > 5000) {
+            throw new Error('FB_OPEN_BOX script quá dài');
+        }
+        if (!source.includes('document.querySelector') || !source.includes('.click(')) {
+            throw new Error('FB_OPEN_BOX script không đúng dạng mở hộp post Facebook');
+        }
+        if (/(fetch|XMLHttpRequest|localStorage|sessionStorage|indexedDB|cookie|eval|import\(|location\s*=)/i.test(source)) {
+            throw new Error('FB_OPEN_BOX script chứa thao tác không được phép');
+        }
     }
 
 }

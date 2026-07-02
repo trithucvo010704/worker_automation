@@ -69,7 +69,8 @@ function executeFlowBody(nodeName = "click") {
                 startNodeId: "start",
                 endNodeId: "end",
                 nodes: {
-                    start: {name: nodeName, value: {}, edges: ["end"]}
+                    start: {name: nodeName, value: {}, edges: ["end"]},
+                    end: {name: "end", value: {}, edges: []}
                 }
             }
         }
@@ -100,6 +101,36 @@ test("execute_script nodes are rejected before browser execution", () => {
     assert.throws(
         () => assertSafeFlow(executeFlowBody("execute_script").flow),
         /execute_script is disabled/
+    );
+});
+
+test("empty flows are rejected before browser execution", () => {
+    assert.throws(
+        () => assertSafeFlow({
+            normalized_flow: {
+                startNodeId: "start",
+                endNodeId: "end",
+                nodes: {}
+            }
+        }),
+        /nodes must not be empty/
+    );
+});
+
+test("flows must have a first-edge path to end", () => {
+    assert.throws(
+        () => assertSafeFlow({
+            normalized_flow: {
+                startNodeId: "start",
+                endNodeId: "end",
+                nodes: {
+                    start: {name: "sleep", value: {}, edges: ["middle"]},
+                    middle: {name: "sleep", value: {}, edges: ["start"]},
+                    end: {name: "end", value: {}, edges: []}
+                }
+            }
+        }),
+        /contains a loop/
     );
 });
 
