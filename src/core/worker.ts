@@ -7,6 +7,7 @@ import WebSocket from "ws";
 import {normalizeProfileDir, ProfileRegistry} from "./browser/profile-registry.js";
 import {BrowserActions} from "./brower.js";
 import {normalizeFacebookPostUrl} from "./scanner/facebook-group-scanner.js";
+import {collectRedactedDomSnapshot} from "../shared/dom-redaction.js";
 
 export class FlowNodeValue {
     [key: string]: any;
@@ -123,6 +124,7 @@ export class AgentWorker {
             throw new Error("backendUrl and code are required");
         }
         const backendUrl = payload.backendUrl.replace(/\/$/, "");
+        this.assertAllowedBackendUrl(backendUrl);
         const localDeviceUid = WorkerConfigStore.getOrCreateLocalDeviceUid();
         const response = await axios.post(`${backendUrl}/api/worker-devices/pair`, {
             code: payload.code,
@@ -142,6 +144,17 @@ export class AgentWorker {
         };
         WorkerConfigStore.save(config);
         return WorkerConfigStore.status();
+    }
+
+    private static assertAllowedBackendUrl(backendUrl: string) {
+        const allowed = (process.env.WORKER_BACKEND_ALLOWLIST
+            || "https://api.votrithuc.click,http://localhost:8080,http://localhost:8081,http://127.0.0.1:8080,http://127.0.0.1:8081")
+            .split(",")
+            .map(value => value.trim().replace(/\/$/, ""))
+            .filter(Boolean);
+        if (!allowed.includes(backendUrl)) {
+            throw new Error("Backend URL is not allowed for this worker");
+        }
     }
 
     static runInBackGround() {
@@ -282,6 +295,7 @@ export class AgentWorker {
             const pages = await browser.pages();
             const page = pages.length > 0 ? pages[0] : await browser.newPage();
             const workflow = job.flow.normalized_flow;
+            this.assertWorkflowSafe(workflow);
             let cNodeId = workflow.startNodeId;
             const actions = new BrowserActions(page);
             const results: any[] = [];
@@ -360,6 +374,17 @@ export class AgentWorker {
         const targetType = (job.targetType || this.inferFacebookTargetType(job.targetUrl)).toUpperCase();
         if (targetType === "GROUP" && !this.isFacebookGroupUrl(job.targetUrl)) {
             throw new Error("FACEBOOK_GROUP_URL_INVALID");
+        }
+    }
+
+    private assertWorkflowSafe(workflow: any) {
+        const nodes = workflow?.nodes;
+        if (!nodes || typeof nodes !== "object") {
+            throw new Error("WORKFLOW_NODES_REQUIRED");
+        }
+        const unsafe = Object.values(nodes).find((node: any) => node?.name === "execute_script");
+        if (unsafe) {
+            throw new Error("EXECUTE_SCRIPT_DISABLED_FOR_WORKER_JOBS");
         }
     }
 
@@ -462,14 +487,7 @@ export class AgentWorker {
 
     private async captureEvidence(page: any) {
         try {
-            const domTree = await page.evaluate(() => {
-                const targetElement = document.querySelector('div[role="dialog"]') || document.body;
-                const clone = targetElement.cloneNode(true) as HTMLElement;
-                ["svg", "script", "style", "noscript", "canvas", "iframe", "video", "audio"].forEach(tag => {
-                    clone.querySelectorAll(tag).forEach(el => el.remove());
-                });
-                return clone.outerHTML;
-            });
+            const domTree = await page.evaluate(collectRedactedDomSnapshot);
             const screenshot = await page.screenshot({encoding: "base64", fullPage: false});
             return {domTree, screenshot};
         } catch (error) {
@@ -521,9 +539,7 @@ export class AgentWorker {
 
     private buildWsUrl() {
         let wsBase = this.config.backendWsUrl || `${this.config.backendUrl}/ws/workers`;
-        wsBase = wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
-        const sep = wsBase.includes("?") ? "&" : "?";
-        return `${wsBase}${sep}token=${encodeURIComponent(this.config.workerToken)}`;
+        return wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
     }
 
     private deleteChromeLocks(userDataDir = WORKER_DATA_DIR) {

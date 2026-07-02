@@ -8,17 +8,79 @@ import * as path from 'path';
 import {ChromeProcessor} from "./chrome.js";
 import {AgentWorker, WorkerConfigStore} from "./worker.js";
 import {BrowserActions} from "./brower.js";
+import {collectRedactedDomSnapshot} from "../shared/dom-redaction.js";
 
-const app = express();
-const port = 3000;
+export const app = express();
+const port = Number(process.env.WORKER_PORT || 3000);
+export const WORKER_HTTP_HOST = process.env.WORKER_HOST || '127.0.0.1';
+const allowedOrigins = (process.env.WORKER_ALLOWED_ORIGINS
+    || 'http://localhost:3000,http://localhost:3001,http://localhost:3002,http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:3002,https://hrm.votrithuc.click,https://hrm-dashboard-pi.vercel.app')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
+const localToken = process.env.WORKER_LOCAL_TOKEN || '';
 const corsOptions = {
-    origin: '*', optionsSuccessStatus: 200
+    origin(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
+        if (isCorsOriginAllowed(origin)) {
+            callback(null, true);
+            return;
+        }
+        callback(new Error('Origin is not allowed by worker CORS policy'));
+    },
+    optionsSuccessStatus: 200
 };
 
 app.use(cors(corsOptions));
 app.use(express.json({limit: '10mb'}));
 
+export function isCorsOriginAllowed(origin: string | undefined) {
+    return !origin || allowedOrigins.includes(origin);
+}
+
+export function requireLocalToken(req: express.Request, res: express.Response, next: express.NextFunction) {
+    if (!localToken) {
+        return res.status(403).json({
+            status: 0,
+            message: 'WORKER_LOCAL_TOKEN is required for this endpoint'
+        });
+    }
+    if (req.header('x-worker-local-token') !== localToken) {
+        return res.status(401).json({status: 0, message: 'Not authenticated'});
+    }
+    next();
+}
+
+function isLegacyProfileEnabled() {
+    return process.env.WORKER_ENABLE_LEGACY_PROFILE === 'true';
+}
+
+export function validateBackendUrl(backendUrl: string) {
+    const allowed = (process.env.WORKER_BACKEND_ALLOWLIST
+        || 'https://api.votrithuc.click,http://localhost:8080,http://localhost:8081,http://127.0.0.1:8080,http://127.0.0.1:8081')
+        .split(',')
+        .map(value => value.trim().replace(/\/$/, ''))
+        .filter(Boolean);
+    const normalized = String(backendUrl || '').trim().replace(/\/$/, '');
+    if (!allowed.includes(normalized)) {
+        throw new Error('Backend URL is not allowed for this worker');
+    }
+}
+
+export function assertSafeFlow(flow: any) {
+    const nodes = flow?.normalized_flow?.nodes;
+    if (!nodes || typeof nodes !== 'object') {
+        throw new Error('Missing flow.normalized_flow.nodes');
+    }
+    const unsafeNode = Object.values(nodes).find((node: any) => node?.name === 'execute_script');
+    if (unsafeNode) {
+        throw new Error('execute_script is disabled for network-delivered flows');
+    }
+}
+
 app.get('/get_mac', (req, res) => {
+    if (!isLegacyProfileEnabled()) {
+        return res.status(404).json({message: 'Legacy profile endpoint disabled', status: 0});
+    }
     let mac = process.env.MAC;
     if (!mac) {
         res.status(400).json({message: 'MAC does not exist', status: 0});
@@ -27,7 +89,10 @@ app.get('/get_mac', (req, res) => {
     }
 });
 
-app.post('/set_mac', (req, res) => {
+app.post('/set_mac', requireLocalToken, (req, res) => {
+    if (!isLegacyProfileEnabled()) {
+        return res.status(404).json({message: 'Legacy profile endpoint disabled', status: 0});
+    }
     try {
         let mac = generateMac(req.body.mac);
         AgentWorker.runInBackGround();
@@ -37,7 +102,10 @@ app.post('/set_mac', (req, res) => {
     }
 });
 
-app.post('/open_profile', async (req, res) => {
+app.post('/open_profile', requireLocalToken, async (req, res) => {
+    if (!isLegacyProfileEnabled()) {
+        return res.status(404).json({message: 'Legacy profile endpoint disabled', status: 0});
+    }
     const mac = process.env.MAC;
     const authMac = req.headers['x-machine-mac'];
     if (!authMac || authMac !== mac) {
@@ -71,6 +139,7 @@ app.get('/pair-status', (req, res) => {
 
 app.post('/pair-worker', async (req, res) => {
     try {
+        validateBackendUrl(req.body?.backendUrl);
         const status = await AgentWorker.pairWithBackend(req.body);
         res.json({status: 1, message: 'Worker paired successfully', data: status});
     } catch (e) {
@@ -173,7 +242,7 @@ app.post('/setup-profile', async (req, res) => {
  * Execute Flow — Agent 2 (Social Poster) gọi từ Spring Boot.
  * Dùng worker profile riêng (đã login FB sẵn).
  */
-app.post('/execute-flow', async (req, res) => {
+app.post('/execute-flow', requireLocalToken, async (req, res) => {
     const {flow} = req.body;
 
     if (!flow || !flow.normalized_flow) {
@@ -181,6 +250,11 @@ app.post('/execute-flow', async (req, res) => {
             status: 0,
             message: 'Missing flow.normalized_flow in request body'
         });
+    }
+    try {
+        assertSafeFlow(flow);
+    } catch (error: any) {
+        return res.status(400).json({status: 0, message: error.message});
     }
 
     const chromePath = process.env.CHROME_PATH
@@ -240,18 +314,7 @@ app.post('/execute-flow', async (req, res) => {
                 // Thu thập bằng chứng cho Agent 3 (Vision) chẩn đoán lỗi
                 try {
                     console.log(`[execute-flow] 📸 Capturing error snapshot & DOM tree for Vision Agent...`);
-                    domTree = await page.evaluate(() => {
-                        let targetElement = document.querySelector('div[role="dialog"]') || document.body;
-                        let clone = targetElement.cloneNode(true) as HTMLElement;
-                        
-                        const junkSelectors = ['svg', 'script', 'style', 'noscript', 'canvas', 'iframe', 'video', 'audio'];
-                        junkSelectors.forEach(tag => {
-                            const elements = clone.querySelectorAll(tag);
-                            elements.forEach(el => el.remove());
-                        });
-                        
-                        return clone.outerHTML;
-                    });
+                    domTree = await page.evaluate(collectRedactedDomSnapshot);
                     const stuckScreenshot = await page.screenshot({ encoding: 'base64', fullPage: false });
                     results.push(stuckScreenshot);
                 } catch (snapErr) {
@@ -285,8 +348,8 @@ app.post('/execute-flow', async (req, res) => {
 
 
 export const runHttpServer = () => {
-    app.listen(port, () => {
-        console.log(`Machine app listening on port ${port}`);
+    app.listen(port, WORKER_HTTP_HOST, () => {
+        console.log(`Machine app listening on http://${WORKER_HTTP_HOST}:${port}`);
         console.log(`Worker profile dir: ${WORKER_DATA_DIR}`);
     });
 }
