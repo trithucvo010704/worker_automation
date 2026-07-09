@@ -577,7 +577,9 @@ export class AgentWorker {
 
     private buildWsUrl() {
         let wsBase = this.config.backendWsUrl || `${this.config.backendUrl}/ws/workers`;
-        return wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
+        const wsUrl = wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
+        const separator = wsUrl.includes("?") ? "&" : "?";
+        return `${wsUrl}${separator}token=${encodeURIComponent(this.config.workerToken)}`;
     }
 
     private deleteChromeLocks(userDataDir = WORKER_DATA_DIR) {
