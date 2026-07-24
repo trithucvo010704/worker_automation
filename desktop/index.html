@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>VTT Careers Worker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">VTT CAREERS · DESKTOP WORKER</p>
+        <h1>Kết nối tuyển dụng với Facebook Group</h1>
+        <p class="lead">Worker giữ phiên Chrome trên máy này, nhận lịch từ HRM và trả trạng thái theo thời gian thực.</p>
+      </div>
+      <div class="app-version" id="app-version">v—</div>
+    </header>
+
+    <section class="status-grid" aria-label="Trạng thái Worker">
+      <article class="status-card"><span>Ứng dụng</span><strong id="runtime-status">Đang khởi động</strong><small id="uptime">—</small></article>
+      <article class="status-card"><span>Backend</span><strong id="connection-status">Chưa kết nối</strong><small id="backend-url">—</small></article>
+      <article class="status-card"><span>Facebook profile</span><strong id="profile-status">Chưa kiểm tra</strong><small id="profile-message">—</small></article>
+    </section>
+
+    <section class="layout">
+      <article class="panel">
+        <div class="panel-heading"><span class="step">1</span><div><h2>Pair thiết bị</h2><p>Lấy pairing code tại Dashboard → Social RPA → Workers.</p></div></div>
+        <form id="pair-form">
+          <label>Backend URL<input id="backend-input" autocomplete="url" required></label>
+          <label>Tên thiết bị<input id="device-name" placeholder="Ví dụ: Máy HR Hà Nội" maxlength="100" required></label>
+          <label>Pairing code<input id="pair-code" placeholder="Dán code một lần" maxlength="120" required></label>
+          <button class="primary" type="submit">Pair và kết nối</button>
+        </form>
+      </article>
+
+      <article class="panel">
+        <div class="panel-heading"><span class="step">2</span><div><h2>Facebook profile</h2><p>Đăng nhập thủ công trong Chrome riêng của Worker.</p></div></div>
+        <label>Profile key<input id="profile-key" value="default" maxlength="100"></label>
+        <div class="button-row">
+          <button class="secondary" id="open-profile" type="button">Mở Chrome đăng nhập</button>
+          <button class="secondary" id="connect-worker" type="button">Kết nối lại</button>
+        </div>
+        <p class="hint">Đăng nhập xong hãy đóng toàn bộ cửa sổ Chrome do Worker mở. Cookie chỉ lưu trên máy này.</p>
+      </article>
+    </section>
+
+    <section class="panel operations">
+      <div><h2>Vận hành</h2><p>Ứng dụng tự heartbeat và reconnect exponential backoff khi mạng gián đoạn.</p></div>
+      <button class="ghost" id="check-update" type="button">Kiểm tra cập nhật</button>
+    </section>
+
+    <div class="notice" id="notice" role="status" aria-live="polite">Worker đang khởi động…</div>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>
