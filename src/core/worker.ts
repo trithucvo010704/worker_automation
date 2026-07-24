@@ -65,10 +65,20 @@ type FlowResult = {
     domTree?: string | null;
 };
 
-const CONFIG_PATH = path.resolve(process.cwd(), "worker-config.json");
-const DEVICE_ID_PATH = path.resolve(process.cwd(), "worker-device-id.txt");
-const WORKER_DATA_DIR = path.resolve(process.cwd(), "worker-chrome-data");
-const WORKER_PROFILE = "Default";
+const CONFIG_PATH = path.resolve(process.env.WORKER_CONFIG_PATH || path.join(process.cwd(), "worker-config.json"));
+const DEVICE_ID_PATH = path.resolve(
+    process.env.WORKER_DEVICE_ID_PATH || path.join(process.cwd(), "worker-device-id.txt"));
+const WORKER_DATA_DIR = path.resolve(
+    process.env.WORKER_DATA_DIR || path.join(process.cwd(), "worker-chrome-data"));
+const WORKER_PROFILE = (process.env.WORKER_CHROME_PROFILE || "Default").trim() || "Default";
+
+export function calculateReconnectDelay(attempt: number, randomValue = Math.random()) {
+    const safeAttempt = Math.max(1, Math.floor(Number.isFinite(attempt) ? attempt : 1));
+    const baseDelay = Math.min(30000, 1000 * (2 ** Math.min(safeAttempt - 1, 5)));
+    const jitterRange = Math.max(250, Math.floor(baseDelay * 0.2));
+    const safeRandom = Math.min(Math.max(randomValue, 0), 0.999999);
+    return baseDelay + Math.floor(safeRandom * jitterRange);
+}
 
 export class WorkerConfigStore {
     static getOrCreateLocalDeviceUid() {
@@ -108,13 +118,24 @@ export class AgentWorker {
     private static singleton: AgentWorker | null = null;
     private ws: WebSocket | null = null;
     private heartbeatTimer: NodeJS.Timeout | null = null;
+    private reconnectTimer: NodeJS.Timeout | null = null;
+    private reconnectAttempt = 0;
+    private stopRequested = false;
+    private static connectionState = {
+        state: "DISCONNECTED",
+        connectedAt: null as string | null,
+        lastHeartbeatAt: null as string | null,
+        lastError: null as string | null,
+        nextRetryAt: null as string | null,
+        reconnectAttempt: 0
+    };
     private readonly config: WorkerConfig;
     private readonly profiles = new ProfileRegistry();
 
     constructor(config?: WorkerConfig) {
         const resolved = config ?? WorkerConfigStore.load();
         if (!resolved?.workerToken) {
-            throw new Error("Worker has not been paired. Call POST /pair-worker first.");
+            throw new Error("Worker chưa được pair. Hãy tạo pairing code trên HRM rồi kết nối thiết bị.");
         }
         this.config = resolved;
     }
@@ -173,8 +194,41 @@ export class AgentWorker {
         return worker;
     }
 
+    static async refreshProfileStatus() {
+        const worker = AgentWorker.singleton ?? new AgentWorker();
+        await worker.reportProfileStatus();
+    }
+
+    static status() {
+        return {
+            ...WorkerConfigStore.status(),
+            connection: {...AgentWorker.connectionState}
+        };
+    }
+
+    static async reportNamedProfileStatus(profileKey: string, profileReady: boolean) {
+        const worker = AgentWorker.singleton ?? new AgentWorker();
+        if (!profileKey || profileKey === "default") {
+            await worker.reportProfileStatus();
+            return;
+        }
+        await worker.postWorker("/api/worker/profiles/status", {
+            profileKey,
+            status: profileReady ? "READY" : "LOGIN_REQUIRED",
+            message: profileReady ? "Worker profile ready" : "Worker profile needs Facebook login"
+        });
+    }
+
     async start() {
+        if (this.stopRequested) return;
         const wsUrl = this.buildWsUrl();
+        AgentWorker.connectionState = {
+            ...AgentWorker.connectionState,
+            state: this.reconnectAttempt > 0 ? "RECONNECTING" : "CONNECTING",
+            lastError: null,
+            nextRetryAt: null,
+            reconnectAttempt: this.reconnectAttempt
+        };
         console.log(`[worker] Connecting to backend: ${wsUrl.replace(this.config.workerToken, "***")}`);
         this.ws = new WebSocket(wsUrl, {
             headers: {
@@ -184,9 +238,21 @@ export class AgentWorker {
 
         this.ws.on("open", () => {
             console.log("[worker] Connected to backend");
+            this.reconnectAttempt = 0;
+            AgentWorker.connectionState = {
+                state: "CONNECTED",
+                connectedAt: new Date().toISOString(),
+                lastHeartbeatAt: new Date().toISOString(),
+                lastError: null,
+                nextRetryAt: null,
+                reconnectAttempt: 0
+            };
             this.send({event: "worker.heartbeat"});
             this.reportProfileStatus().catch(console.error);
-            this.heartbeatTimer = setInterval(() => this.send({event: "worker.heartbeat"}), 15000);
+            this.heartbeatTimer = setInterval(() => {
+                this.send({event: "worker.heartbeat"});
+                AgentWorker.connectionState.lastHeartbeatAt = new Date().toISOString();
+            }, 15000);
         });
 
         this.ws.on("message", (raw) => {
@@ -201,27 +267,56 @@ export class AgentWorker {
                 clearInterval(this.heartbeatTimer);
                 this.heartbeatTimer = null;
             }
-            setTimeout(() => {
-                if (AgentWorker.singleton === this) {
-                    this.start().catch(console.error);
-                }
-            }, 10000);
+            if (!this.stopRequested && AgentWorker.singleton === this) {
+                this.scheduleReconnect();
+            }
         });
 
         this.ws.on("error", (error) => {
             console.error("[worker] WebSocket error:", error.message);
+            AgentWorker.connectionState.lastError = error.message;
         });
     }
 
     stop() {
+        this.stopRequested = true;
         if (this.heartbeatTimer) {
             clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = null;
+        }
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
         }
         this.ws?.close();
         this.ws = null;
         this.profiles.stopAll().catch(console.error);
         AgentWorker.singleton = null;
+        AgentWorker.connectionState = {
+            ...AgentWorker.connectionState,
+            state: "STOPPED",
+            nextRetryAt: null
+        };
+    }
+
+    private scheduleReconnect() {
+        this.reconnectAttempt += 1;
+        const delay = calculateReconnectDelay(this.reconnectAttempt);
+        AgentWorker.connectionState = {
+            ...AgentWorker.connectionState,
+            state: "RECONNECTING",
+            nextRetryAt: new Date(Date.now() + delay).toISOString(),
+            reconnectAttempt: this.reconnectAttempt
+        };
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (!this.stopRequested && AgentWorker.singleton === this) {
+                this.start().catch((error) => {
+                    AgentWorker.connectionState.lastError = error?.message || String(error);
+                    this.scheduleReconnect();
+                });
+            }
+        }, delay);
     }
 
     private async handleMessage(raw: string) {
@@ -500,13 +595,16 @@ export class AgentWorker {
     }
 
     private extractResultJson(job: BackendJobMessage, results: any[]) {
-        if (job.type !== "FACEBOOK_GROUP_SCAN") {
+        if (job.type !== "FACEBOOK_GROUP_SCAN" && job.type !== "FACEBOOK_COMMENT_SCAN"
+            && job.type !== "FACEBOOK_COMMENT_REPLY" && job.type !== "FACEBOOK_COMMENT_REPLY_VERIFY"
+            && job.type !== "FACEBOOK_TARGET_PREFLIGHT") {
             return null;
         }
         try {
             const scanResult = [...results].reverse().find(result =>
                 result && typeof result === "object" && !Array.isArray(result)
-                && ("posts" in result || "collected_count" in result)
+                && ("posts" in result || "comments" in result || "collected_count" in result
+                    || "canPost" in result || "reply_comment_id" in result)
             );
             return JSON.stringify(scanResult || results);
         } catch {
@@ -561,12 +659,21 @@ export class AgentWorker {
             path.join(profilePath, "Cookies"),
             path.join(profilePath, "Network", "Cookies")
         ].some((cookiePath) => fs.existsSync(cookiePath));
+        const message = hasCookies
+            ? "Worker profile ready"
+            : "Worker profile needs Facebook login. Call local POST /setup-profile first.";
         await this.postWorker("/api/worker/profile-status", {
             profileReady: hasCookies,
-            message: hasCookies
-                ? "Worker profile ready"
-                : "Worker profile needs Facebook login. Call local POST /setup-profile first."
+            message
         });
+        const profileKey = (process.env.WORKER_PROFILE_KEY || "").trim();
+        if (profileKey) {
+            await this.postWorker("/api/worker/profiles/status", {
+                profileKey,
+                status: hasCookies ? "READY" : "LOGIN_REQUIRED",
+                message
+            });
+        }
     }
 
     private send(payload: any) {
