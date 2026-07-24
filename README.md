@@ -9,9 +9,11 @@
 
 ## Tiếng Việt
 
-### Vì sao Worker được tách riêng?
+### Vì sao sản phẩm cần Worker?
 
-Tự động hóa giao diện cần Chrome, session đăng nhập và tài nguyên của thiết bị thực thi. Đưa toàn bộ việc này vào Backend sẽ làm tăng rủi ro bảo mật, xung đột profile và tải vận hành. Worker tách browser execution thành một sidecar local, còn Backend giữ quyền điều phối và business rules.
+Worker là cầu nối giữa kế hoạch tuyển dụng trong VTT Careers HRM và các Facebook Group nơi ứng viên đang hoạt động. Sau khi AI hỗ trợ tạo JD và HR phê duyệt chiến dịch, Backend giao job cho Worker đăng bài bằng Chrome profile đã đăng nhập, quét bài theo chiến dịch rồi trả dữ liệu, trạng thái và bằng chứng. Nhờ đó, một tác vụ vốn phải lặp lại thủ công trên từng group trở thành một phần có thể điều phối và theo dõi trong quy trình tuyển dụng end-to-end.
+
+Worker được tách khỏi Backend vì browser automation cần Chrome, session đăng nhập và tài nguyên của thiết bị thực thi. Thiết kế sidecar local giúp credential/session ở gần thiết bị người dùng, trong khi Backend vẫn giữ business rules, quyền điều phối và dữ liệu nguồn. Luồng cốt lõi là Facebook Group; README không trình bày Worker như công cụ đăng bài Fanpage.
 
 | Pain point | Cách Worker xử lý |
 |---|---|
@@ -29,12 +31,20 @@ flowchart LR
     HR["HR Dashboard"] --> API["Backend API"]
     API -->|"Pairing + WebSocket job dispatch"| Worker["RPA Worker\nRepository này"]
     Worker -->|"Puppeteer + persistent profile"| Chrome["Local Chrome"]
-    Chrome --> Facebook["Facebook UI"]
+    Chrome --> Facebook["Facebook Groups"]
     Worker -->|"Progress · Complete · Fail"| API
     Worker -->|"Redacted DOM + screenshot on failure"| API
 ```
 
 Worker không phải frontend public và không phải source of truth cho nghiệp vụ. Nó chỉ thực thi flow đã được Backend chuẩn hóa, rồi báo trạng thái và bằng chứng trở lại.
+
+### Vai trò trong Version 1 và Version 2
+
+- **Version 1 đã khóa phạm vi:** nhận job đăng bài, quét bài/comment và reply comment Facebook Group; dùng persistent Chrome profile; kiểm tra quyền/khả năng truy cập group; báo tiến độ, kết quả và bằng chứng khi lỗi; hỗ trợ onboarding và đóng gói Electron cho Windows.
+- Comment/lead được trả về Backend để nối Inbox, link ứng tuyển và pipeline. Worker chỉ thực thi job bất đồng bộ, không tự quyết định nghiệp vụ tuyển dụng.
+- **Version 2 dự kiến:** Worker tham gia phân phối quảng cáo tuyển dụng và các workflow hỗ trợ website tuyển dụng được tạo tự động, với quyền và cơ chế kiểm soát riêng cho từng provider.
+
+Messenger inbox, Zalo và quảng cáo trả phí không thuộc Version 1.
 
 ### Năng lực chính
 
@@ -48,7 +58,9 @@ Worker không phải frontend public và không phải source of truth cho nghi�
 - Vô hiệu hóa `execute_script` đối với flow nhận qua mạng.
 - Thu thập screenshot và DOM đã redaction khi node thất bại.
 - Hỗ trợ REST sidecar local và WebSocket worker mode.
-- Build TypeScript hoặc đóng gói executable Windows.
+- Build TypeScript hoặc đóng gói ứng dụng Electron cho Windows (installer/portable).
+- Onboarding Desktop: pair thiết bị, mở Chrome profile, quan sát health/reconnect và kiểm tra cập nhật.
+- Preflight quyền Facebook Group bằng đúng Worker Profile trước khi chạy campaign.
 
 ### Luồng pairing và thực thi
 
@@ -74,15 +86,17 @@ HR tạo pairing code trên Dashboard
 
 ### Trạng thái hiện tại
 
-**Đã triển khai**
+**Đã triển khai trong Version 1**
 
 - Local health/pairing/profile endpoints.
 - REST execution với local-token protection.
 - Backend pairing và WebSocket dispatch.
-- Heartbeat, reconnect và job result callbacks.
+- Heartbeat, exponential-backoff reconnect có jitter và job result callbacks.
 - Per-profile concurrency guard.
 - Flow/URL hardening và regression tests.
 - Failure evidence với DOM redaction.
+- Facebook Group post/scan/comment/reply, preflight quyền group và trạng thái job bất đồng bộ.
+- Electron onboarding, health/reconnect và build Windows installer/portable không ký số.
 
 **Giới hạn**
 
@@ -146,11 +160,19 @@ Chạy bản đã build:
 npm start
 ```
 
-Đóng gói executable Windows:
+Chạy Desktop ở chế độ phát triển:
 
 ```powershell
-npm run build:exe
+npm run desktop:dev
 ```
+
+Đóng gói Windows installer và portable executable:
+
+```powershell
+npm run desktop:build
+```
+
+Ứng dụng Electron chỉ tải renderer local, bật `contextIsolation`, sandbox và tắt Node integration. Auto-update dùng `electron-updater` nhưng chỉ hoạt động khi bản phát hành đã cấu hình nguồn update và `WORKER_UPDATE_ENABLED=true`; bản local không giả báo đã cập nhật.
 
 ### Demo và mua/triển khai
 
@@ -168,9 +190,11 @@ Repository khai báo giấy phép ISC trong `package.json`. Việc sử dụng c
 
 ## English
 
-### Why is the Worker separate?
+### Why does the product need a Worker?
 
-Browser automation needs Chrome, authenticated sessions, and execution resources close to the target device. Running all of that inside the Backend would increase security risk, profile conflicts, and operational load. The Worker isolates browser execution in a local sidecar while the Backend retains orchestration and business rules.
+The Worker connects recruitment plans inside VTT Careers HRM with the Facebook Groups where candidates are active. After AI assists with the JD and HR approves a campaign, the Backend dispatches jobs to the Worker, which publishes through an authenticated Chrome profile, scans campaign posts, and returns structured data, state, and evidence. Repetitive work across individual groups therefore becomes an orchestrated and observable part of the end-to-end recruitment workflow.
+
+It remains separate because browser automation needs Chrome, authenticated sessions, and execution resources close to the user device. The local-sidecar design keeps credentials and sessions near that device while the Backend owns business rules, orchestration, and source data. Its primary workflow is Facebook Groups; this README does not present the Worker as a Fanpage publishing tool.
 
 | Pain point | Worker response |
 |---|---|
@@ -188,12 +212,20 @@ flowchart LR
     HR["HR Dashboard"] --> API["Backend API"]
     API -->|"Pairing + WebSocket job dispatch"| Worker["RPA Worker\nThis repository"]
     Worker -->|"Puppeteer + persistent profile"| Chrome["Local Chrome"]
-    Chrome --> Facebook["Facebook UI"]
+    Chrome --> Facebook["Facebook Groups"]
     Worker -->|"Progress · Complete · Fail"| API
     Worker -->|"Redacted DOM + screenshot on failure"| API
 ```
 
 The Worker is neither a public frontend nor the source of truth for recruitment rules. It executes normalized flows supplied by the Backend and reports state and evidence back.
+
+### Version 1 and Version 2 role
+
+- **Frozen Version 1 scope:** receive Facebook Group post, post/comment scan, and comment-reply jobs; use persistent Chrome profiles; preflight group access; report progress/results and failure evidence; support Electron onboarding and Windows packaging.
+- Comments/leads return to the Backend for Inbox, application-link, and pipeline processing. The Worker executes asynchronous jobs but never owns recruitment decisions.
+- **Planned Version 2:** participate in recruitment-ad distribution and workflows supporting automatically generated recruitment sites, with provider-specific permissions and controls.
+
+Messenger inbox, Zalo, and paid advertising are outside Version 1.
 
 ### Core capabilities
 
@@ -231,7 +263,7 @@ HR creates a pairing code in the Dashboard
 
 ### Current status
 
-**Implemented:** local health/pairing/profile APIs, protected REST execution, Backend pairing, WebSocket dispatch, heartbeats, reconnect, job callbacks, profile concurrency, workflow hardening, regression tests, and redacted failure evidence.
+**Implemented in Version 1:** local health/pairing/profile APIs, protected REST execution, Backend pairing, WebSocket dispatch, heartbeats, reconnect, job callbacks, profile concurrency, Facebook Group post/scan/comment/reply, group-access preflight, workflow hardening, regression tests, redacted failure evidence, Electron onboarding, and unsigned Windows installer/portable builds.
 
 **Limitations:** Google Chrome is required; Facebook sessions depend on the real account state; Facebook may change its UI or require checkpoints/approval; the Worker is not a hosted demo; failure evidence supports diagnosis but does not guarantee automatic recovery for every UI change.
 
