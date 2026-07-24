@@ -1,7 +1,10 @@
 import {Page} from "puppeteer-core";
 import {sleepTimeout} from "../shared/utils.js";
 import {scanFacebookGroupPosts} from "./scanner/facebook-group-scanner.js";
+import {scanFacebookPostComments} from "./scanner/facebook-comment-scanner.js";
 import {FlowNodeValue} from "./worker.js";
+import {replyFacebookComment, verifyFacebookCommentReply} from "./facebook-comment-reply.js";
+import {preflightFacebookGroup} from "./facebook-group-preflight.js";
 
 export class BrowserActions {
     private page: Page;
@@ -52,6 +55,38 @@ export class BrowserActions {
         }
     }
 
+    async scan_facebook_post_comments(value: FlowNodeValue) {
+        console.log('BrowserActions - scan_facebook_post_comments');
+        await this.waitForPageSettled();
+        return await scanFacebookPostComments(this.page, value as any);
+    }
+
+    async reply_facebook_comment(value: FlowNodeValue) {
+        console.log('BrowserActions - reply_facebook_comment');
+        await this.waitForPageSettled();
+        return await replyFacebookComment(this.page, {
+            comment_id: String(value.comment_id || ''),
+            text: String(value.text || ''),
+            timeout: value.timeout
+        });
+    }
+
+    async verify_facebook_comment_reply(value: FlowNodeValue) {
+        console.log('BrowserActions - verify_facebook_comment_reply');
+        await this.waitForPageSettled();
+        return await verifyFacebookCommentReply(this.page, {
+            comment_id: String(value.comment_id || ''),
+            text: String(value.text || ''),
+            timeout: value.timeout
+        });
+    }
+
+    async preflight_facebook_group(_value: FlowNodeValue) {
+        console.log('BrowserActions - preflight_facebook_group');
+        await this.waitForPageSettled();
+        return preflightFacebookGroup(this.page);
+    }
+
     async click_element(value: FlowNodeValue) {
         console.log('BrowserActions - click_element');
         const selector = value.selector;
@@ -84,19 +119,13 @@ export class BrowserActions {
         const labels = (value.labels || ['Đăng', 'Post', 'Publish']).map(String);
         const startedAt = Date.now();
 
-        while (Date.now() - startedAt < timeoutMs) {
-            if (selector) {
-                const element = await this.page.$(selector).catch(() => null);
-                if (element && await this.isVisibleAndEnabled(element)) {
-                    await this.clickElementHandle(element, selector);
-                    console.log(`BrowserActions - click_facebook_post_button thành công bằng selector: ${selector}`);
-                    return true;
-                }
-            }
+        await this.dismissFacebookComposerSuggestions();
 
-            const buttons = await this.page.$$(
-                "div[role='dialog'] [role='button'], div[role='dialog'] button, div[role='dialog'] [aria-label]"
-            );
+        while (Date.now() - startedAt < timeoutMs) {
+            const semanticSelector = "div[role='dialog'] [role='button'], div[role='dialog'] button";
+            const candidateSelector = selector ? `${selector}, ${semanticSelector}` : semanticSelector;
+            const buttons = await this.page.$$(candidateSelector);
+            const candidates: Array<{button: any; raw: string; score: number}> = [];
             for (const button of buttons) {
                 const meta = await button.evaluate((el: Element, expectedLabels: string[]) => {
                     const normalize = (value: string | null | undefined) => String(value || '')
@@ -107,16 +136,17 @@ export class BrowserActions {
                     const target = el as HTMLElement;
                     const rect = target.getBoundingClientRect();
                     const style = window.getComputedStyle(target);
-                    const raw = [
+                    const rawValues = [
                         target.getAttribute('aria-label'),
                         target.getAttribute('title'),
                         target.innerText,
                         target.textContent
-                    ].filter(Boolean).join(' ');
-                    const text = normalize(raw);
+                    ].filter((item): item is string => Boolean(item));
+                    const raw = rawValues.join(' ');
+                    const normalizedValues = rawValues.map(normalize);
                     const matches = expectedLabels
                         .map(normalize)
-                        .some(label => label && (text === label || text.includes(label)));
+                        .some(label => label && normalizedValues.includes(label));
                     const disabled = !!target.closest('[aria-disabled="true"], [disabled]')
                         || target.getAttribute('aria-disabled') === 'true'
                         || target.hasAttribute('disabled');
@@ -124,20 +154,60 @@ export class BrowserActions {
                         && rect.height > 0
                         && style.display !== 'none'
                         && style.visibility !== 'hidden';
-                    return {matches, disabled, visible, raw};
-                }, labels).catch(() => ({matches: false, disabled: true, visible: false, raw: ''}));
+                    const area = rect.width * rect.height;
+                    return {matches, disabled, visible, raw, area, y: rect.y};
+                }, labels).catch(() => ({matches: false, disabled: true, visible: false, raw: '', area: 0, y: 0}));
 
                 if (meta.matches && meta.visible && !meta.disabled) {
-                    await this.clickElementHandle(button, meta.raw || 'Facebook post button');
-                    console.log(`BrowserActions - click_facebook_post_button thành công: ${meta.raw}`);
-                    return true;
+                    candidates.push({button, raw: meta.raw, score: meta.area + meta.y});
                 }
+            }
+
+            candidates.sort((left, right) => right.score - left.score);
+            const selected = candidates[0];
+            if (selected) {
+                await this.clickElementHandle(selected.button, selected.raw || 'Facebook post button');
+                await this.waitForFacebookPostSubmission(Math.max(timeoutMs, 12000));
+                console.log(`BrowserActions - click_facebook_post_button đã xác nhận submit: ${selected.raw}`);
+                return true;
             }
 
             await sleepTimeout(500);
         }
 
         throw new Error("Không tìm thấy nút Đăng/Post trong Facebook dialog");
+    }
+
+    private async dismissFacebookComposerSuggestions() {
+        const hasVisibleSuggestions = await this.page.evaluate(() => {
+            const dialog = document.querySelector("div[role='dialog']");
+            if (!dialog) return false;
+            return Array.from(dialog.querySelectorAll("[role='listbox'], [role='option']")).some(element => {
+                const target = element as HTMLElement;
+                const rect = target.getBoundingClientRect();
+                const style = window.getComputedStyle(target);
+                return rect.width > 0 && rect.height > 0
+                    && style.display !== 'none' && style.visibility !== 'hidden';
+            });
+        }).catch(() => false);
+        if (hasVisibleSuggestions) {
+            await this.page.keyboard.press('Escape');
+            await sleepTimeout(500);
+            console.log('BrowserActions - đã đóng popup gợi ý trong Facebook composer');
+        }
+    }
+
+    private async waitForFacebookPostSubmission(timeoutMs: number) {
+        const startedAt = Date.now();
+        const composerSelector = "div[role='dialog'] div[role='textbox'][contenteditable='true']";
+        while (Date.now() - startedAt < timeoutMs) {
+            const composer = await this.page.$(composerSelector).catch(() => null);
+            if (!composer || !(await this.isVisibleAndEnabled(composer))) {
+                return;
+            }
+            await sleepTimeout(500);
+        }
+        throw new Error("POST_SUBMISSION_NOT_CONFIRMED: Facebook composer vẫn mở sau khi bấm Đăng/Post");
     }
 
     async scroll_by_duration(value: FlowNodeValue) {
@@ -406,6 +476,54 @@ export class BrowserActions {
         const timeout = (value.timeout ?? 10) * 1000;
         const element = await this.page.waitForSelector(selector, {visible: true, timeout: timeout});
         return !!element;
+    }
+
+    async inspect_facebook_composer_controls() {
+        console.log('BrowserActions - inspect_facebook_composer_controls');
+        return await this.page.evaluate(() => {
+            const visible = (element: Element) => {
+                const target = element as HTMLElement;
+                const rect = target.getBoundingClientRect();
+                const style = window.getComputedStyle(target);
+                return rect.width > 0 && rect.height > 0
+                    && style.display !== 'none'
+                    && style.visibility !== 'hidden';
+            };
+            const dialogs = Array.from(document.querySelectorAll("div[role='dialog']"));
+            const composerDialogs = dialogs.filter(dialog =>
+                dialog.querySelector("div[role='textbox'][contenteditable='true']"));
+            const controls = composerDialogs.flatMap(dialog =>
+                Array.from(dialog.querySelectorAll("button, [role='button'], [aria-label]"))
+                    .map(element => {
+                        const target = element as HTMLElement;
+                        const rect = target.getBoundingClientRect();
+                        const text = String(target.innerText || target.textContent || '')
+                            .replace(/\s+/g, ' ').trim().slice(0, 120);
+                        return {
+                            tag: target.tagName.toLowerCase(),
+                            role: target.getAttribute('role'),
+                            ariaLabel: target.getAttribute('aria-label'),
+                            title: target.getAttribute('title'),
+                            tabIndex: target.getAttribute('tabindex'),
+                            disabled: target.hasAttribute('disabled'),
+                            ariaDisabled: target.getAttribute('aria-disabled'),
+                            visible: visible(target),
+                            bounds: {
+                                x: Math.round(rect.x), y: Math.round(rect.y),
+                                width: Math.round(rect.width), height: Math.round(rect.height)
+                            },
+                            text
+                        };
+                    }));
+            return {
+                dialogCount: dialogs.length,
+                composerDialogCount: composerDialogs.length,
+                visibleSuggestionCount: composerDialogs.reduce((count, dialog) =>
+                    count + Array.from(dialog.querySelectorAll("[role='listbox'], [role='option']"))
+                        .filter(visible).length, 0),
+                controls
+            };
+        });
     }
 
     private async waitForPageSettled() {
