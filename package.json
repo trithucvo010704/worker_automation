@@ -1,9 +1,10 @@
 {
-  "name": "pp-crawler",
+  "name": "vtt-careers-worker",
+  "productName": "VTT Careers Worker",
   "version": "1.0.0",
   "license": "ISC",
-  "description": "",
-  "main": "src/index.ts",
+  "description": "Desktop RPA Worker for VTT Careers HRM",
+  "main": "dist/desktop/main.js",
   "bin": "dist/index.js",
   "pkg": {
     "targets": [
@@ -13,10 +14,13 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test src/core/sidecar-hardening.test.ts",
+    "test": "tsx --test src/core/sidecar-hardening.test.ts src/core/scanner/facebook-comment-scanner.test.ts src/core/facebook-comment-reply.test.ts src/core/facebook-group-preflight.test.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "build:exe": "npm run build && npx pkg ."
+    "build:exe": "npm run desktop:build",
+    "desktop:dev": "npm run build && electron .",
+    "desktop:pack": "npm run build && electron-builder --dir",
+    "desktop:build": "npm run build && electron-builder --win nsis portable"
   },
   "author": "Ezi Solutions",
   "dependencies": {
@@ -25,6 +29,7 @@
     "axios": "^1.13.3",
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
+    "electron-updater": "^6.6.2",
     "express": "^5.2.1",
     "p-queue": "^6.6.2",
     "puppeteer": "^24.32.0",
@@ -38,10 +43,42 @@
     "@types/cors": "^2.8.19",
     "@types/dotenv": "^6.1.1",
     "@types/express": "^5.0.6",
-    "@types/node": "^25.0.6",
-    "pkg": "^5.8.1",
+    "@types/node": "^22.18.0",
+    "electron": "^43.2.0",
+    "electron-builder": "^26.0.12",
     "ts-node": "^10.9.2",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
+  },
+  "build": {
+    "appId": "click.votrithuc.careers.worker",
+    "productName": "VTT Careers Worker",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "../frontend/vtt-hrm-dashboard/src/app/favicon.ico",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "artifactName": "VTT-Careers-Worker-Setup-${version}-${arch}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "VTT-Careers-Worker-Portable-${version}-${arch}.${ext}"
+    },
+    "publish": null
   }
 }
