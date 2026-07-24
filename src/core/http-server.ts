@@ -9,6 +9,7 @@ import {ChromeProcessor} from "./chrome.js";
 import {AgentWorker, WorkerConfigStore} from "./worker.js";
 import {BrowserActions} from "./brower.js";
 import {collectRedactedDomSnapshot} from "../shared/dom-redaction.js";
+import {normalizeProfileDir} from "./browser/profile-registry.js";
 
 export const app = express();
 const port = Number(process.env.WORKER_PORT || 3000);
@@ -169,11 +170,17 @@ app.post('/open_profile', requireLocalToken, async (req, res) => {
 });
 
 app.get('/health', (req, res) => {
-    res.json({status: 1, message: 'Worker is healthy', uptime: process.uptime()});
+    res.json({
+        status: 1,
+        message: 'Worker is healthy',
+        uptime: process.uptime(),
+        appVersion: process.env.npm_package_version || 'dev',
+        worker: AgentWorker.status()
+    });
 });
 
 app.get('/pair-status', (req, res) => {
-    res.json({status: 1, data: WorkerConfigStore.status()});
+    res.json({status: 1, data: AgentWorker.status()});
 });
 
 app.post('/pair-worker', async (req, res) => {
@@ -189,6 +196,7 @@ app.post('/pair-worker', async (req, res) => {
 app.post('/connect-worker', async (req, res) => {
     try {
         AgentWorker.runInBackGround();
+        await AgentWorker.refreshProfileStatus();
         res.json({status: 1, message: 'Worker backend connection started', data: WorkerConfigStore.status()});
     } catch (e) {
         res.status(400).json({status: 0, message: e.message});
@@ -201,25 +209,42 @@ app.post('/connect-worker', async (req, res) => {
 // Lần đầu: mở Chrome → login FB thủ công → cookie tự lưu
 // Các lần sau: tái dùng profile đã login
 // ========================================
-const WORKER_DATA_DIR = path.resolve(process.cwd(), 'worker-chrome-data');
-const WORKER_PROFILE = 'Default';
+const WORKER_DATA_DIR = path.resolve(
+    process.env.WORKER_DATA_DIR || path.join(process.cwd(), 'worker-chrome-data'));
+const WORKER_PROFILE = (process.env.WORKER_CHROME_PROFILE || 'Default').trim() || 'Default';
+
+function resolveWorkerProfile(profileKey?: unknown) {
+    const key = String(profileKey || '').trim();
+    if (!key || key === 'default') {
+        return {profileKey: 'default', userDataDir: WORKER_DATA_DIR, profileDirectory: WORKER_PROFILE};
+    }
+    return {
+        profileKey: key,
+        userDataDir: path.join(WORKER_DATA_DIR, 'profiles', normalizeProfileDir(key)),
+        profileDirectory: WORKER_PROFILE
+    };
+}
+
+function profileCookiePath(userDataDir: string, profileDirectory: string) {
+    const profilePath = path.join(userDataDir, profileDirectory);
+    return [path.join(profilePath, 'Cookies'), path.join(profilePath, 'Network', 'Cookies')]
+        .find(candidate => fs.existsSync(candidate));
+}
 
 /**
  * Kiểm tra worker profile đã được setup chưa (đã login FB)
  */
 app.get('/worker-profile-status', (req, res) => {
-    const profilePath = path.join(WORKER_DATA_DIR, WORKER_PROFILE);
+    const runtime = resolveWorkerProfile(req.query.profileKey);
+    const profilePath = path.join(runtime.userDataDir, runtime.profileDirectory);
     const exists = fs.existsSync(profilePath);
-    const cookiePaths = [
-        path.join(profilePath, 'Cookies'),
-        path.join(profilePath, 'Network', 'Cookies')
-    ];
-    const cookiePath = cookiePaths.find((candidate) => fs.existsSync(candidate));
+    const cookiePath = profileCookiePath(runtime.userDataDir, runtime.profileDirectory);
     const hasCookies = Boolean(cookiePath);
     res.json({
         status: 1,
         pairing: WorkerConfigStore.status(),
-        profilePath: WORKER_DATA_DIR,
+        profileKey: runtime.profileKey,
+        profilePath: runtime.userDataDir,
         profileExists: exists,
         hasCookies: hasCookies,
         cookiePath,
@@ -237,9 +262,10 @@ app.post('/setup-profile', async (req, res) => {
     const chromePath = process.env.CHROME_PATH
         || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
-    // Đảm bảo thư mục tồn tại
-    if (!fs.existsSync(WORKER_DATA_DIR)) {
-        fs.mkdirSync(WORKER_DATA_DIR, {recursive: true});
+    const runtime = resolveWorkerProfile(req.body?.profileKey);
+
+    if (!fs.existsSync(runtime.userDataDir)) {
+        fs.mkdirSync(runtime.userDataDir, {recursive: true});
     }
 
     try {
@@ -248,8 +274,8 @@ app.post('/setup-profile', async (req, res) => {
             headless: false,
             defaultViewport: null,
             args: [
-                `--user-data-dir=${WORKER_DATA_DIR}`,
-                `--profile-directory=${WORKER_PROFILE}`,
+                `--user-data-dir=${runtime.userDataDir}`,
+                `--profile-directory=${runtime.profileDirectory}`,
                 '--no-first-run',
                 '--no-default-browser-check',
                 '--disable-infobars',
@@ -260,16 +286,27 @@ app.post('/setup-profile', async (req, res) => {
         // Mở Facebook cho user login
         const pages = await browser.pages();
         const page = pages[0] || await browser.newPage();
-        await page.goto('https://www.facebook.com', {waitUntil: 'networkidle2', timeout: 30000});
+        await page.goto('https://www.facebook.com', {
+            waitUntil: 'domcontentloaded',
+            timeout: 30000
+        }).catch((error) => {
+            console.warn('[setup-profile] Facebook navigation did not finish in time; Chrome remains open for manual login:',
+                error?.message || error);
+        });
 
         res.json({
             status: 1,
+            profileKey: runtime.profileKey,
             message: 'Chrome opened with worker profile. Please login to Facebook manually, then CLOSE Chrome when done. Cookies will be saved.'
         });
 
         // Đợi browser đóng (user tự đóng sau khi login)
         browser.on('disconnected', () => {
-            console.log('[setup-profile] Chrome closed. Worker profile saved.');
+            console.log(`[setup-profile] Chrome closed. Worker profile ${runtime.profileKey} saved.`);
+            const hasCookies = Boolean(profileCookiePath(runtime.userDataDir, runtime.profileDirectory));
+            AgentWorker.reportNamedProfileStatus(runtime.profileKey, hasCookies)
+                .then(() => console.log('[setup-profile] Worker profile status synchronized with backend.'))
+                .catch((error) => console.error('[setup-profile] Could not synchronize profile status:', error?.message || error));
         });
     } catch (err) {
         console.error('[setup-profile] Error:', err);
@@ -282,7 +319,7 @@ app.post('/setup-profile', async (req, res) => {
  * Dùng worker profile riêng (đã login FB sẵn).
  */
 app.post('/execute-flow', requireLocalToken, async (req, res) => {
-    const {flow} = req.body;
+    const {flow, profileKey} = req.body;
 
     if (!flow || !flow.normalized_flow) {
         return res.status(400).json({
@@ -298,12 +335,13 @@ app.post('/execute-flow', requireLocalToken, async (req, res) => {
 
     const chromePath = process.env.CHROME_PATH
         || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+    const runtime = resolveWorkerProfile(profileKey);
 
-    console.log(`[execute-flow] Starting with worker profile: ${WORKER_DATA_DIR}`);
+    console.log(`[execute-flow] Starting with worker profile: ${runtime.profileKey}`);
 
     // Xóa lock files trước khi launch
     for (const lockName of ['lockfile', 'SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-        const lockPath = path.join(WORKER_DATA_DIR, lockName);
+        const lockPath = path.join(runtime.userDataDir, lockName);
         try { if (fs.existsSync(lockPath)) { fs.unlinkSync(lockPath); console.log(`[execute-flow] Deleted: ${lockName}`); } } catch (_) {}
     }
 
@@ -315,8 +353,8 @@ app.post('/execute-flow', requireLocalToken, async (req, res) => {
             headless: false,
             defaultViewport: null,
             args: [
-                `--user-data-dir=${WORKER_DATA_DIR}`,
-                `--profile-directory=${WORKER_PROFILE}`,
+                `--user-data-dir=${runtime.userDataDir}`,
+                `--profile-directory=${runtime.profileDirectory}`,
                 '--no-first-run',
                 '--no-default-browser-check',
                 '--disable-infobars',
@@ -390,9 +428,13 @@ app.post('/execute-flow', requireLocalToken, async (req, res) => {
 });
 
 
+let httpServer: ReturnType<typeof app.listen> | null = null;
+
 export const runHttpServer = () => {
-    app.listen(port, WORKER_HTTP_HOST, () => {
+    if (httpServer) return httpServer;
+    httpServer = app.listen(port, WORKER_HTTP_HOST, () => {
         console.log(`Machine app listening on http://${WORKER_HTTP_HOST}:${port}`);
         console.log(`Worker profile dir: ${WORKER_DATA_DIR}`);
     });
+    return httpServer;
 }

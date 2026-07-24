@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type {AddressInfo} from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 
 process.env.WORKER_LOCAL_TOKEN = "test-local-token";
 process.env.WORKER_BACKEND_ALLOWLIST = "http://localhost:8080,https://api.votrithuc.click";
+process.env.WORKER_CONFIG_PATH = path.join(os.tmpdir(), `vtt-worker-missing-config-${process.pid}.json`);
 delete process.env.WORKER_HOST;
 
 const {
@@ -13,6 +16,7 @@ const {
     validateBackendUrl,
     WORKER_HTTP_HOST
 } = require("./http-server.js");
+const {calculateReconnectDelay} = require("./worker.js");
 const {redactDomClone, shouldRedactAttribute} = require("../shared/dom-redaction.js");
 
 class FakeElement {
@@ -95,6 +99,16 @@ test("backend URL allowlist accepts exact normalized origins only", () => {
         () => validateBackendUrl("http://localhost.evil.example:8080"),
         /Backend URL is not allowed/
     );
+});
+
+test("reconnect delay uses bounded exponential backoff with jitter", () => {
+    assert.equal(calculateReconnectDelay(1, 0), 1000);
+    assert.equal(calculateReconnectDelay(2, 0), 2000);
+    assert.equal(calculateReconnectDelay(3, 0), 4000);
+    assert.equal(calculateReconnectDelay(6, 0), 30000);
+    assert.equal(calculateReconnectDelay(100, 0), 30000);
+    assert.ok(calculateReconnectDelay(1, 0.999999) < 1250);
+    assert.ok(calculateReconnectDelay(100, 0.999999) < 36000);
 });
 
 test("execute_script nodes are rejected before browser execution", () => {
@@ -192,6 +206,27 @@ test("pair-worker rejects backend URLs outside the allowlist before pairing", as
         assert.equal(response.status, 400);
         assert.equal(payload.status, 0);
         assert.match(payload.message, /Backend URL is not allowed/);
+    } finally {
+        server.close();
+    }
+});
+
+test("connect-worker returns an actionable Vietnamese error before pairing", async () => {
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    const {port} = server.address() as AddressInfo;
+    try {
+        const response = await fetch(`http://127.0.0.1:${port}/connect-worker`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: "{}"
+        });
+        const payload = await response.json();
+
+        assert.equal(response.status, 400);
+        assert.equal(payload.status, 0);
+        assert.match(payload.message, /Worker chưa được pair/);
+        assert.match(payload.message, /pairing code trên HRM/);
     } finally {
         server.close();
     }
