@@ -10,6 +10,10 @@ output/
 !.env.example
 worker-config.json
 worker-device-id.txt
+worker-callback-queue.json
+worker-callback-queue.json.tmp
+worker-callback-queue.json.dead-letter.json
+worker-callback-queue.json.dead-letter.json.tmp
 worker-chrome-data
 chrome-worker-data
 *.log
