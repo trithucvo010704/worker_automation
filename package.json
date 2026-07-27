@@ -14,7 +14,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test src/core/sidecar-hardening.test.ts src/core/scanner/facebook-comment-scanner.test.ts src/core/facebook-comment-reply.test.ts src/core/facebook-group-preflight.test.ts",
+    "test": "tsx --test src/core/sidecar-hardening.test.ts src/core/scanner/facebook-comment-scanner.test.ts src/core/facebook-comment-reply.test.ts src/core/facebook-group-preflight.test.ts src/core/facebook-post-actions.test.ts src/core/worker-failure-payload.test.ts src/core/posted-url-verification.test.ts src/shared/dom-redaction.test.ts src/core/callback-queue.test.ts",
     "build": "tsc",
     "start": "node dist/index.js",
     "build:exe": "npm run desktop:build",
