@@ -7,8 +7,7 @@ import * as path from 'path';
 
 import {ChromeProcessor} from "./chrome.js";
 import {AgentWorker, WorkerConfigStore} from "./worker.js";
-import {BrowserActions} from "./brower.js";
-import {collectRedactedDomSnapshot} from "../shared/dom-redaction.js";
+import {assertFlowGraphSafe, runFlow} from "./flow-executor.js";
 import {normalizeProfileDir} from "./browser/profile-registry.js";
 
 export const app = express();
@@ -19,7 +18,6 @@ const allowedOrigins = (process.env.WORKER_ALLOWED_ORIGINS
     .split(',')
     .map(origin => origin.trim())
     .filter(Boolean);
-const localToken = process.env.WORKER_LOCAL_TOKEN || '';
 const corsOptions = {
     origin(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
         if (isCorsOriginAllowed(origin)) {
@@ -39,6 +37,7 @@ export function isCorsOriginAllowed(origin: string | undefined) {
 }
 
 export function requireLocalToken(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const localToken = process.env.WORKER_LOCAL_TOKEN || '';
     if (!localToken) {
         return res.status(403).json({
             status: 0,
@@ -67,54 +66,96 @@ export function validateBackendUrl(backendUrl: string) {
     }
 }
 
+export type ConnectWorkerOperatorError = {
+    httpStatus: number;
+    code: string;
+    message: string;
+    logDetail: string;
+};
+
+function sanitizeConnectWorkerLogDetail(value: unknown) {
+    return String(value || "Unknown connect-worker error")
+        .replace(/Bearer\s+[^\s,;"']+/gi, "Bearer [redacted]")
+        .replace(/((?:worker[_-]?token|authorization|pairing[_-]?code|token)["']?\s*[:=]\s*["']?)[^\s,;"']+/gi,
+            "$1[redacted]")
+        .replace(/([?&](?:token|code)=)[^&\s]+/gi, "$1[redacted]")
+        .slice(0, 800);
+}
+
+/**
+ * L-44: lỗi axios/callback là chi tiết nội bộ. Operator chỉ nhận code + hướng xử lý
+ * ổn định; server log giữ status/network code đã lọc và không bao giờ chứa token.
+ */
+export function toConnectWorkerOperatorError(error: any): ConnectWorkerOperatorError {
+    const raw = String(error?.message || error || "");
+    const responseStatus = Number(error?.response?.status);
+    const embeddedStatus = Number(raw.match(/(?:HTTP|status code)\s+(\d{3})/i)?.[1]);
+    const status = Number.isFinite(responseStatus) && responseStatus > 0
+        ? responseStatus
+        : (Number.isFinite(embeddedStatus) && embeddedStatus > 0 ? embeddedStatus : null);
+    const networkCode = String(error?.code || raw.match(
+        /\b(ECONNABORTED|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|ETIMEDOUT|EAI_AGAIN)\b/i
+    )?.[1] || "").toUpperCase();
+    const logDetail = sanitizeConnectWorkerLogDetail(
+        [status ? `HTTP ${status}` : null, networkCode || null, raw].filter(Boolean).join(" | ")
+    );
+
+    if (/Worker chưa được pair/i.test(raw)) {
+        return {
+            httpStatus: 400,
+            code: "WORKER_NOT_PAIRED",
+            message: "Worker chưa được pair. Hãy tạo pairing code trên HRM rồi kết nối thiết bị.",
+            logDetail
+        };
+    }
+    if (status === 401) {
+        return {
+            httpStatus: 401,
+            code: "WORKER_TOKEN_INVALID",
+            message: "Token Worker không hợp lệ hoặc đã hết hiệu lực. Hãy ghép lại thiết bị bằng pairing code mới trên HRM.",
+            logDetail
+        };
+    }
+    if (status === 403) {
+        return {
+            httpStatus: 403,
+            code: "WORKER_TOKEN_FORBIDDEN",
+            message: "Token Worker không có quyền kết nối Backend. Hãy ghép lại thiết bị hoặc liên hệ quản trị viên.",
+            logDetail
+        };
+    }
+    if (networkCode === "ECONNABORTED" || networkCode === "ETIMEDOUT" || /timeout/i.test(raw)) {
+        return {
+            httpStatus: 504,
+            code: "WORKER_BACKEND_TIMEOUT",
+            message: "Backend phản hồi quá lâu. Hãy kiểm tra kết nối mạng và thử lại.",
+            logDetail
+        };
+    }
+    if (["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN"]
+        .includes(networkCode) || /network error|socket hang up/i.test(raw)) {
+        return {
+            httpStatus: 503,
+            code: "WORKER_BACKEND_UNAVAILABLE",
+            message: "Không thể kết nối tới Backend. Hãy kiểm tra Backend đang chạy và kết nối mạng, rồi thử lại.",
+            logDetail
+        };
+    }
+    return {
+        httpStatus: 502,
+        code: "WORKER_BACKEND_CONNECTION_FAILED",
+        message: "Không thể kết nối Worker với Backend. Hãy kiểm tra cấu hình và thử lại.",
+        logDetail
+    };
+}
+
+/**
+ * L-11: bộ luật an toàn giờ nằm trong flow-executor và dùng chung với WS worker.
+ * Giữ nguyên tên hàm + nguyên văn thông điệp lỗi ('sidecar' dialect) để không đổi
+ * hợp đồng của `/execute-flow` mà backend đang gọi.
+ */
 export function assertSafeFlow(flow: any) {
-    const workflow = flow?.normalized_flow;
-    const nodes = workflow?.nodes;
-    if (!nodes || typeof nodes !== 'object') {
-        throw new Error('Missing flow.normalized_flow.nodes');
-    }
-    if (Object.keys(nodes).length === 0) {
-        throw new Error('flow.normalized_flow.nodes must not be empty');
-    }
-    if (!workflow.startNodeId || !workflow.endNodeId) {
-        throw new Error('flow.normalized_flow.startNodeId and endNodeId are required');
-    }
-    if (!nodes[workflow.startNodeId]) {
-        throw new Error('flow.normalized_flow.startNodeId does not exist in nodes');
-    }
-    if (!nodes[workflow.endNodeId]) {
-        throw new Error('flow.normalized_flow.endNodeId does not exist in nodes');
-    }
-    const unsafeNode = Object.values(nodes).find((node: any) => node?.name === 'execute_script');
-    if (unsafeNode) {
-        throw new Error('execute_script is disabled for network-delivered flows');
-    }
-    for (const [nodeId, node] of Object.entries(nodes)) {
-        const current = node as any;
-        if (!current || typeof current !== 'object' || typeof current.name !== 'string') {
-            throw new Error(`Invalid workflow node: ${nodeId}`);
-        }
-        if (!Array.isArray(current.edges)) {
-            throw new Error(`Workflow node ${nodeId} edges must be an array`);
-        }
-        if (nodeId !== workflow.endNodeId && current.edges.length === 0) {
-            throw new Error(`Workflow node ${nodeId} must point to the next node`);
-        }
-        for (const edge of current.edges) {
-            if (!nodes[edge]) {
-                throw new Error(`Workflow node ${nodeId} points to missing node ${edge}`);
-            }
-        }
-    }
-    const visited = new Set<string>();
-    let cursor = workflow.startNodeId;
-    while (cursor !== workflow.endNodeId) {
-        if (visited.has(cursor)) {
-            throw new Error('Workflow first-edge path contains a loop');
-        }
-        visited.add(cursor);
-        cursor = nodes[cursor].edges[0];
-    }
+    assertFlowGraphSafe(flow?.normalized_flow, 'sidecar');
 }
 
 app.get('/get_mac', (req, res) => {
@@ -198,8 +239,65 @@ app.post('/connect-worker', async (req, res) => {
         AgentWorker.runInBackGround();
         await AgentWorker.refreshProfileStatus();
         res.json({status: 1, message: 'Worker backend connection started', data: WorkerConfigStore.status()});
-    } catch (e) {
-        res.status(400).json({status: 0, message: e.message});
+    } catch (error: any) {
+        const operatorError = toConnectWorkerOperatorError(error);
+        console.error(`[connect-worker] ${operatorError.code}: ${operatorError.logDetail}`);
+        res.status(operatorError.httpStatus).json({
+            status: 0,
+            code: operatorError.code,
+            message: operatorError.message
+        });
+    }
+});
+
+app.get('/operator/callbacks', requireLocalToken, (_req, res) => {
+    try {
+        const dispatcher = AgentWorker.callbacks();
+        const deadLetters = dispatcher.listDeadLettersSanitized();
+        res.json({
+            status: 1,
+            data: {
+                pendingCount: dispatcher.pendingCount(),
+                deadLetterCount: deadLetters.length,
+                deadLetters
+            }
+        });
+    } catch (error: any) {
+        res.status(500).json({
+            status: 0,
+            message: `CALLBACK_QUEUE_UNREADABLE:${error?.message || error}`
+        });
+    }
+});
+
+app.post('/operator/callbacks/dead-letters/recover', requireLocalToken, (req, res) => {
+    if (req.body?.confirm !== true) {
+        return res.status(400).json({status: 0, message: 'confirm=true is required'});
+    }
+    if (!Array.isArray(req.body?.ids) || req.body.ids.length < 1 || req.body.ids.length > 100) {
+        return res.status(400).json({status: 0, message: 'ids must contain between 1 and 100 callback ids'});
+    }
+    const ids = req.body.ids.map((id: unknown) => typeof id === 'string' ? id.trim() : '');
+    if (ids.some((id: string) => !/^[A-Za-z0-9._:-]{1,200}$/.test(id))) {
+        return res.status(400).json({status: 0, message: 'ids contains an invalid callback id'});
+    }
+    try {
+        const dispatcher = AgentWorker.callbacks();
+        const recovered = dispatcher.recoverDeadLetterIds([...new Set<string>(ids)]);
+        const deadLetters = dispatcher.listDeadLettersSanitized();
+        return res.json({
+            status: 1,
+            data: {
+                recovered,
+                pendingCount: dispatcher.pendingCount(),
+                deadLetterCount: deadLetters.length
+            }
+        });
+    } catch (error: any) {
+        return res.status(500).json({
+            status: 0,
+            message: `CALLBACK_DEAD_LETTER_RECOVERY_FAILED:${error?.message || error}`
+        });
     }
 });
 
@@ -333,98 +431,37 @@ app.post('/execute-flow', requireLocalToken, async (req, res) => {
         return res.status(400).json({status: 0, message: error.message});
     }
 
-    const chromePath = process.env.CHROME_PATH
-        || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
     const runtime = resolveWorkerProfile(profileKey);
+    console.log(`[execute-flow] FLOW_REQUESTED Chạy flow với worker profile: ${runtime.profileKey}`);
 
-    console.log(`[execute-flow] Starting with worker profile: ${runtime.profileKey}`);
+    // L-11: dọn lock, mở Chrome, nạp shim __name (L-45), chạy vòng lặp node và thu bằng chứng
+    // đều nằm trong flow-executor dùng chung với WS worker. Hình dạng response của endpoint
+    // này giữ nguyên để không phá SocialPosterService phía backend.
+    const outcome = await runFlow({
+        workflow: flow.normalized_flow,
+        runtime,
+        logPrefix: '[execute-flow]',
+        dialect: 'sidecar'
+    });
 
-    // Xóa lock files trước khi launch
-    for (const lockName of ['lockfile', 'SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-        const lockPath = path.join(runtime.userDataDir, lockName);
-        try { if (fs.existsSync(lockPath)) { fs.unlinkSync(lockPath); console.log(`[execute-flow] Deleted: ${lockName}`); } } catch (_) {}
-    }
-
-    let browser = null;
-
-    try {
-        browser = await puppeteer.launch({
-            executablePath: chromePath,
-            headless: false,
-            defaultViewport: null,
-            args: [
-                `--user-data-dir=${runtime.userDataDir}`,
-                `--profile-directory=${runtime.profileDirectory}`,
-                '--no-first-run',
-                '--no-default-browser-check',
-                '--disable-infobars',
-                '--no-proxy-server'
-            ]
+    if (outcome.status === 1) {
+        return res.json({
+            status: 1,
+            message: 'Flow executed successfully',
+            screenshot: outcome.screenshot,
+            result: outcome.results
         });
-
-        const pages = await browser.pages();
-        const page = pages.length > 0 ? pages[0] : await browser.newPage();
-        console.log(`[execute-flow] Chrome launched, starting flow...`);
-
-        // Execute flow
-        const workflow = flow.normalized_flow;
-        let cNodeId = workflow.startNodeId;
-        const actions = new BrowserActions(page);
-        const results: any[] = [];
-        let errorLog = null;
-        let nodeError = null;
-
-        let domTree = null;
-
-        while (cNodeId !== workflow.endNodeId) {
-            const node = workflow.nodes[cNodeId];
-            try {
-                console.log(`[execute-flow] Node: ${node.name}`, node.value);
-                const handler = (actions as any)[node.name];
-                if (typeof handler !== 'function') {
-                    throw new Error(`Unsupported worker action: ${node.name}`);
-                }
-                const result = await handler.call(actions, node.value);
-                results.push(result);
-                cNodeId = node.edges[0];
-            } catch (e) {
-                errorLog = e.message;
-                nodeError = {...node, id: cNodeId};
-                console.error(`[execute-flow] ❌ Error at node ${cNodeId}: ${e.message}`);
-                
-                // Thu thập bằng chứng cho Agent 3 (Vision) chẩn đoán lỗi
-                try {
-                    console.log(`[execute-flow] 📸 Capturing error snapshot & DOM tree for Vision Agent...`);
-                    domTree = await page.evaluate(collectRedactedDomSnapshot);
-                    const stuckScreenshot = await page.screenshot({ encoding: 'base64', fullPage: false });
-                    results.push(stuckScreenshot);
-                } catch (snapErr) {
-                    console.error(`[execute-flow] Failed to capture snapshot:`, snapErr);
-                }
-                break;
-            }
-        }
-
-        let screenshot = null;
-        const lastResult = results[results.length - 1];
-        if (typeof lastResult === 'string' && lastResult.length > 1000) {
-            screenshot = lastResult;
-        }
-
-        await browser.close();
-
-        if (errorLog) {
-            console.log(`[execute-flow] ❌ Flow failed at node: ${nodeError?.name}`);
-            res.json({status: 0, message: errorLog, node_error: nodeError, result: results, domTree});
-        } else {
-            console.log(`[execute-flow] ✅ Flow completed successfully`);
-            res.json({status: 1, message: 'Flow executed successfully', screenshot, result: results});
-        }
-    } catch (err) {
-        console.error(`[execute-flow] ❌ Fatal error:`, err);
-        if (browser) try { await browser.close(); } catch (_) {}
-        res.json({status: 0, message: err.message || 'Unknown error'});
     }
+    if (outcome.fatal) {
+        return res.json({status: 0, message: outcome.message || 'Unknown error'});
+    }
+    return res.json({
+        status: 0,
+        message: outcome.message,
+        node_error: outcome.nodeError,
+        result: outcome.results,
+        domTree: outcome.domTree
+    });
 });
 
 
