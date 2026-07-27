@@ -1,13 +1,13 @@
 import axios from "axios";
 import * as fs from "fs";
 import * as path from "path";
-import puppeteer from "puppeteer-core";
 import WebSocket from "ws";
 
 import {normalizeProfileDir, ProfileRegistry} from "./browser/profile-registry.js";
-import {BrowserActions} from "./brower.js";
 import {normalizeFacebookPostUrl} from "./scanner/facebook-group-scanner.js";
-import {collectRedactedDomSnapshot} from "../shared/dom-redaction.js";
+import {runFlow} from "./flow-executor.js";
+import {CallbackKind, WorkerCallbackDispatcher} from "./callback-queue.js";
+import {sleepTimeout} from "../shared/utils.js";
 
 export class FlowNodeValue {
     [key: string]: any;
@@ -55,7 +55,7 @@ type BackendJobMessage = {
     profileDir?: string;
 };
 
-type FlowResult = {
+export type FlowResult = {
     status: number;
     message: string;
     screenshot?: string | null;
@@ -65,12 +65,97 @@ type FlowResult = {
     domTree?: string | null;
 };
 
+const POST_FLOW_ACTION_BY_NODE_ID: Record<string, string> = {
+    open_box: "FB_OPEN_BOX",
+    type_hook: "FB_TYPE_HOOK",
+    paste_body: "FB_PASTE_BODY",
+    click_post: "FB_CLICK_POST"
+};
+
+/**
+ * L-20: actionName ổn định nằm trong node.value theo flow contract, không phải node.name
+ * (node.name chỉ là tên handler runtime như `enter_input`). Worker cũ vẫn được hỗ trợ bằng
+ * map node id của bốn bước post hiện hành.
+ */
+export function resolveFailureActionName(nodeError: any): string | undefined {
+    const explicit = nodeError?.value?.actionName;
+    if (typeof explicit === "string") {
+        const normalized = explicit.trim();
+        if (/^[A-Z][A-Z0-9_]{1,99}$/.test(normalized)) {
+            return normalized;
+        }
+    }
+    const nodeId = typeof nodeError?.id === "string" ? nodeError.id.trim() : "";
+    return POST_FLOW_ACTION_BY_NODE_ID[nodeId];
+}
+
+export function buildWorkerFailurePayload(result: FlowResult) {
+    return {
+        message: result.message,
+        screenshotBase64: result.screenshot,
+        domTree: result.domTree,
+        nodeId: result.node_error?.id,
+        actionName: resolveFailureActionName(result.node_error),
+        nodeError: result.node_error
+    };
+}
+
+export function selectNewFacebookPostUrl(input: {
+    currentUrl: string | null | undefined;
+    hrefs: string[];
+    baselineUrls: Iterable<string>;
+    targetUrl: string;
+}): string {
+    const baseline = new Set(Array.from(input.baselineUrls)
+        .map(url => normalizeFacebookPostUrl(url))
+        .filter((url): url is string => Boolean(url)));
+    const groupId = extractFacebookGroupIdentifier(input.targetUrl);
+    const belongsToTarget = (url: string) => !groupId || url.includes(`/groups/${groupId}/`);
+    const isFreshPost = (url: string | null): url is string =>
+        Boolean(url && looksLikeFacebookPostUrl(url) && belongsToTarget(url) && !baseline.has(url));
+
+    const currentUrl = normalizeFacebookPostUrl(input.currentUrl);
+    if (isFreshPost(currentUrl)) {
+        return currentUrl;
+    }
+
+    const freshCandidates = Array.from(new Set(input.hrefs
+        .map(href => normalizeFacebookPostUrl(href))
+        .filter(isFreshPost)));
+    return freshCandidates[0] || input.targetUrl;
+}
+
+export function looksLikeFacebookPostUrl(url: string | null) {
+    if (!url) return false;
+    return /\/groups\/[^/]+\/posts\/[^/?#]+\/?$|\/permalink\/[^/?#]+\/?$|story_fbid=|[?&]set=gm\./.test(url);
+}
+
+export function facebookPostVerificationNeedle(content: string | null | undefined) {
+    return String(content || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]/gi, "")
+        .toLowerCase()
+        .slice(0, 48);
+}
+
+function extractFacebookGroupIdentifier(targetUrl: string) {
+    try {
+        const parsed = new URL(targetUrl);
+        return parsed.pathname.match(/^\/groups\/([^/]+)/)?.[1] || null;
+    } catch {
+        return null;
+    }
+}
+
 const CONFIG_PATH = path.resolve(process.env.WORKER_CONFIG_PATH || path.join(process.cwd(), "worker-config.json"));
 const DEVICE_ID_PATH = path.resolve(
     process.env.WORKER_DEVICE_ID_PATH || path.join(process.cwd(), "worker-device-id.txt"));
 const WORKER_DATA_DIR = path.resolve(
     process.env.WORKER_DATA_DIR || path.join(process.cwd(), "worker-chrome-data"));
 const WORKER_PROFILE = (process.env.WORKER_CHROME_PROFILE || "Default").trim() || "Default";
+/** Khoá profile mặc định, khớp với resolveWorkerProfile() ở http-server và desktop/main. */
+const DEFAULT_PROFILE_KEY = "default";
 
 export function calculateReconnectDelay(attempt: number, randomValue = Math.random()) {
     const safeAttempt = Math.max(1, Math.floor(Number.isFinite(attempt) ? attempt : 1));
@@ -121,6 +206,11 @@ export class AgentWorker {
     private reconnectTimer: NodeJS.Timeout | null = null;
     private reconnectAttempt = 0;
     private stopRequested = false;
+    /**
+     * L-07: một dispatcher duy nhất cho cả tiến trình. Dùng chung file hàng đợi nên
+     * không được tạo nhiều bản song song (tránh ghi đè lẫn nhau).
+     */
+    private static callbackDispatcher: WorkerCallbackDispatcher | null = null;
     private static connectionState = {
         state: "DISCONNECTED",
         connectedAt: null as string | null,
@@ -164,7 +254,24 @@ export class AgentWorker {
             deviceName: payload.deviceName
         };
         WorkerConfigStore.save(config);
+        // Singleton đang chạy giữ config cũ trong bộ nhớ (this.config là readonly, gán một lần
+        // lúc khởi tạo). Không làm mới thì worker vẫn dùng token cũ, WebSocket kẹt RECONNECTING
+        // và backend thấy thiết bị OFFLINE mãi — trong khi người dùng đã thấy báo "pair thành công".
+        AgentWorker.reloadConfig();
         return WorkerConfigStore.status();
+    }
+
+    /**
+     * Dựng lại singleton bằng config vừa lưu để việc ghép thiết bị có hiệu lực ngay,
+     * không cần khởi động lại tiến trình worker.
+     */
+    static reloadConfig() {
+        const current = AgentWorker.singleton;
+        if (current) {
+            current.stop();
+            AgentWorker.singleton = null;
+        }
+        return AgentWorker.runInBackGround();
     }
 
     private static assertAllowedBackendUrl(backendUrl: string) {
@@ -208,19 +315,32 @@ export class AgentWorker {
 
     static async reportNamedProfileStatus(profileKey: string, profileReady: boolean) {
         const worker = AgentWorker.singleton ?? new AgentWorker();
-        if (!profileKey || profileKey === "default") {
-            await worker.reportProfileStatus();
-            return;
-        }
+        const key = (profileKey || "").trim() || DEFAULT_PROFILE_KEY;
+        // Luôn báo trạng thái theo profileKey. Nhánh cũ chuyển riêng "default" sang endpoint
+        // device-level legacy, nên bản ghi WorkerProfile mặc định không bao giờ rời trạng thái
+        // LOGIN_REQUIRED — chặn tạo FacebookAccount, gán target, preflight và chiến dịch.
         await worker.postWorker("/api/worker/profiles/status", {
-            profileKey,
+            profileKey: key,
             status: profileReady ? "READY" : "LOGIN_REQUIRED",
             message: profileReady ? "Worker profile ready" : "Worker profile needs Facebook login"
         });
+        // Giữ tương thích ngược với cờ profileReady cấp thiết bị.
+        await worker.postWorker("/api/worker/profile-status", {
+            profileReady,
+            message: profileReady ? "Worker profile ready" : "Worker profile needs Facebook login"
+        }).catch(() => undefined);
     }
 
     async start() {
         if (this.stopRequested) return;
+        // L-07: worker vừa khởi động lại — kết quả job của phiên trước còn nằm trên đĩa.
+        const dispatcher = AgentWorker.callbacks();
+        const pending = dispatcher.pendingCount();
+        if (pending > 0) {
+            console.log(`[worker] CALLBACK_QUEUE_RESUMED Còn ${pending} callback tồn từ phiên trước, sẽ gửi lại`);
+        }
+        dispatcher.startBackgroundFlush();
+        dispatcher.flush().catch(() => undefined);
         const wsUrl = this.buildWsUrl();
         AgentWorker.connectionState = {
             ...AgentWorker.connectionState,
@@ -249,6 +369,10 @@ export class AgentWorker {
             };
             this.send({event: "worker.heartbeat"});
             this.reportProfileStatus().catch(console.error);
+            // L-07: backend vừa sống lại — đẩy ngay các callback còn tồn trên đĩa.
+            AgentWorker.callbacks().flush().catch((error) => {
+                console.error(`[worker] CALLBACK_FLUSH_FAILED ${error?.message || error}`);
+            });
             this.heartbeatTimer = setInterval(() => {
                 this.send({event: "worker.heartbeat"});
                 AgentWorker.connectionState.lastHeartbeatAt = new Date().toISOString();
@@ -341,15 +465,12 @@ export class AgentWorker {
                     resultJson: result.resultJson
                 });
             } else {
-                await this.failJob(job.jobId, {
-                    message: result.message,
-                    screenshotBase64: result.screenshot,
-                    domTree: result.domTree,
-                    nodeId: result.node_error?.id,
-                    nodeError: result.node_error
-                });
+                await this.failJob(job.jobId, buildWorkerFailurePayload(result));
             }
         } catch (error: any) {
+            // L-07: nhánh này từng gọi failJob mà bản thân failJob lại ném khi backend chết,
+            // nên kết quả job mất trắng. Nay failJob đi qua hàng đợi bền vững và không ném.
+            console.error(`[worker] JOB_HANDLER_FAILED Job ${job.jobId} lỗi ngoài vòng flow: ${error?.message || error}`);
             await this.failJob(job.jobId, {message: error?.message || "Unknown worker error"});
         } finally {
             this.profiles.release(profileId);
@@ -362,93 +483,57 @@ export class AgentWorker {
         }
         this.validateJob(job);
 
-        const chromePath = process.env.CHROME_PATH
-            || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-
-        const runtimeProfile = this.resolveRuntimeProfile(job, profileId);
-        if (!fs.existsSync(runtimeProfile.userDataDir)) {
-            fs.mkdirSync(runtimeProfile.userDataDir, {recursive: true});
-        }
-        this.deleteChromeLocks(runtimeProfile.userDataDir);
-
-        let browser: any = null;
-        try {
-            browser = await puppeteer.launch({
-                executablePath: chromePath,
-                headless: false,
-                defaultViewport: null,
-                args: [
-                    `--user-data-dir=${runtimeProfile.userDataDir}`,
-                    `--profile-directory=${runtimeProfile.profileDirectory}`,
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-infobars",
-                    "--no-proxy-server"
-                ]
-            });
-
-            const pages = await browser.pages();
-            const page = pages.length > 0 ? pages[0] : await browser.newPage();
-            const workflow = job.flow.normalized_flow;
-            this.assertWorkflowSafe(workflow);
-            let cNodeId = workflow.startNodeId;
-            const actions = new BrowserActions(page);
-            const results: any[] = [];
-            let nodeError: any = null;
-            let errorLog: string | null = null;
-            let domTree: string | null = null;
-
-            while (cNodeId !== workflow.endNodeId) {
-                const node = workflow.nodes[cNodeId];
-                try {
-                    console.log(`[worker] Node: ${node.name}`, node.value);
-                    const handler = (actions as any)[node.name];
-                    if (typeof handler !== "function") {
-                        throw new Error(`Unsupported worker action: ${node.name}`);
-                    }
-                    const result = await handler.call(actions, node.value);
-                    results.push(result);
-                    cNodeId = node.edges[0];
-                } catch (error: any) {
-                    errorLog = error?.message || "Node execution failed";
-                    nodeError = {...node, id: cNodeId};
-                    const evidence = await this.captureEvidence(page);
-                    domTree = evidence.domTree;
-                    if (evidence.screenshot) {
-                        results.push(evidence.screenshot);
-                    }
-                    break;
+        // L-11: vòng lặp node, hàm validate và chỗ thu bằng chứng nằm trong flow-executor
+        // dùng chung với REST sidecar `/execute-flow`. Phần riêng của WS worker (postedUrl,
+        // resultJson, trạng thái duyệt bài) đi qua hook afterFlow vì cần `page` còn sống.
+        let postUrlsBeforeSubmit: string[] | null = null;
+        const outcome = await runFlow({
+            workflow: job.flow.normalized_flow,
+            runtime: this.resolveRuntimeProfile(job, profileId),
+            logPrefix: "[worker]",
+            dialect: "worker",
+            beforeNode: async (page, node) => {
+                if (job.type === "FACEBOOK_POST" && node.name === "click_facebook_post_button") {
+                    postUrlsBeforeSubmit = await this.collectFacebookPostUrls(page);
                 }
-            }
+            },
+            afterFlow: async (page) => ({
+                postedUrl: await this.resolvePostedUrl(page, job, postUrlsBeforeSubmit),
+                postState: await this.detectFacebookPostState(page)
+            })
+        });
 
-            const lastResult = results[results.length - 1];
-            const screenshot = typeof lastResult === "string" && lastResult.length > 1000 ? lastResult : null;
-            const postedUrl = await this.resolvePostedUrl(page, job);
-            const resultJson = this.extractResultJson(job, results);
-            const postState = await this.detectFacebookPostState(page);
-            await browser.close();
-
-            if (errorLog) {
-                return {status: 0, message: errorLog, node_error: nodeError, domTree, screenshot};
-            }
+        if (outcome.status !== 1) {
             return {
-                status: 1,
-                message: postState === "PENDING_APPROVAL"
-                    ? "Flow executed successfully; Facebook group post may be pending approval"
-                    : "Flow executed successfully",
-                screenshot,
-                postedUrl,
-                resultJson
+                status: 0,
+                message: outcome.fatal ? (outcome.message || "Fatal worker error") : outcome.message,
+                node_error: outcome.nodeError,
+                domTree: outcome.domTree,
+                screenshot: outcome.screenshot
             };
-        } catch (error: any) {
-            if (browser) {
-                try {
-                    await browser.close();
-                } catch (_) {
-                }
-            }
-            return {status: 0, message: error?.message || "Fatal worker error"};
         }
+        const postedUrl = outcome.extra.postedUrl ?? null;
+        if (job.type === "FACEBOOK_POST" && !looksLikeFacebookPostUrl(normalizeFacebookPostUrl(postedUrl))) {
+            return {
+                status: 0,
+                message: "POST_SUBMISSION_UNVERIFIED: Facebook đã đóng composer nhưng Worker chưa xác minh được permalink",
+                node_error: {
+                    id: "screenshot",
+                    name: "take_screenshot",
+                    value: {actionName: "FB_CLICK_POST"}
+                },
+                screenshot: outcome.screenshot
+            };
+        }
+        return {
+            status: 1,
+            message: outcome.extra.postState === "PENDING_APPROVAL"
+                ? "Flow executed successfully; Facebook group post may be pending approval"
+                : "Flow executed successfully",
+            screenshot: outcome.screenshot,
+            postedUrl: postedUrl ?? job.targetUrl,
+            resultJson: this.extractResultJson(job, outcome.results)
+        };
     }
 
     private validateJob(job: BackendJobMessage) {
@@ -472,54 +557,12 @@ export class AgentWorker {
         }
     }
 
-    private assertWorkflowSafe(workflow: any) {
-        const nodes = workflow?.nodes;
-        if (!nodes || typeof nodes !== "object") {
-            throw new Error("WORKFLOW_NODES_REQUIRED");
-        }
-        if (Object.keys(nodes).length === 0) {
-            throw new Error("WORKFLOW_NODES_EMPTY");
-        }
-        if (!workflow.startNodeId || !workflow.endNodeId) {
-            throw new Error("WORKFLOW_START_END_REQUIRED");
-        }
-        if (!nodes[workflow.startNodeId]) {
-            throw new Error("WORKFLOW_START_NODE_NOT_FOUND");
-        }
-        if (!nodes[workflow.endNodeId]) {
-            throw new Error("WORKFLOW_END_NODE_NOT_FOUND");
-        }
-        const unsafe = Object.values(nodes).find((node: any) => node?.name === "execute_script");
-        if (unsafe) {
-            throw new Error("EXECUTE_SCRIPT_DISABLED_FOR_WORKER_JOBS");
-        }
-        for (const [nodeId, node] of Object.entries(nodes)) {
-            const current = node as any;
-            if (!current || typeof current !== "object" || typeof current.name !== "string") {
-                throw new Error(`WORKFLOW_NODE_INVALID:${nodeId}`);
-            }
-            if (!Array.isArray(current.edges)) {
-                throw new Error(`WORKFLOW_NODE_EDGES_INVALID:${nodeId}`);
-            }
-            if (nodeId !== workflow.endNodeId && current.edges.length === 0) {
-                throw new Error(`WORKFLOW_NODE_NEXT_REQUIRED:${nodeId}`);
-            }
-            for (const edge of current.edges) {
-                if (!nodes[edge]) {
-                    throw new Error(`WORKFLOW_NODE_EDGE_MISSING:${nodeId}:${edge}`);
-                }
-            }
-        }
-        const visited = new Set<string>();
-        let cursor = workflow.startNodeId;
-        while (cursor !== workflow.endNodeId) {
-            if (visited.has(cursor)) {
-                throw new Error("WORKFLOW_FIRST_EDGE_LOOP");
-            }
-            visited.add(cursor);
-            cursor = nodes[cursor].edges[0];
-        }
-    }
+    /**
+     * L-11: bộ luật an toàn cho flow nhận qua mạng KHÔNG còn bản riêng ở đây.
+     * `runFlow()` gọi `assertFlowGraphSafe(workflow, "worker")` trong flow-executor —
+     * cùng luật với REST sidecar `/execute-flow`, chỉ khác bộ thông điệp lỗi.
+     * Cố tình không để lại wrapper private để không mọc lại điểm validate thứ hai.
+     */
 
     private resolveProfileId(job: BackendJobMessage) {
         const profileId = (job.profileId || "default").trim();
@@ -553,45 +596,93 @@ export class AgentWorker {
         }
     }
 
-    private async resolvePostedUrl(page: any, job: BackendJobMessage): Promise<string> {
-        if (job.type !== "FACEBOOK_POST") {
-            return job.targetUrl;
-        }
-        const currentUrl = normalizeFacebookPostUrl(page.url());
-        if (this.looksLikeFacebookPostUrl(currentUrl)) {
-            return currentUrl;
-        }
-
-        const groupId = this.extractGroupIdentifier(job.targetUrl);
+    private async collectFacebookPostUrls(page: any): Promise<string[]> {
         const hrefs: string[] = await page.evaluate(() => {
             return Array.from(document.querySelectorAll("a[href]"))
                 .map(anchor => (anchor as HTMLAnchorElement).href)
                 .filter(Boolean);
         }).catch(() => [] as string[]);
-
-        const candidates: string[] = Array.from(new Set<string>(
-            hrefs
-                .map(href => normalizeFacebookPostUrl(href))
-                .filter((href): href is string => !!href && this.looksLikeFacebookPostUrl(href))
-        ));
-        const sameGroup = groupId
-            ? candidates.find(url => url.includes(`/groups/${groupId}/`))
-            : null;
-        return sameGroup || candidates[0] || job.targetUrl;
+        return hrefs
+            .map(href => normalizeFacebookPostUrl(href))
+            .filter((href): href is string => Boolean(href && looksLikeFacebookPostUrl(href)));
     }
 
-    private looksLikeFacebookPostUrl(url: string | null) {
-        if (!url) return false;
-        return /\/groups\/[^/]+\/posts\/[^/?#]+\/?$|\/permalink\/[^/?#]+\/?$|story_fbid=|[?&]set=gm\./.test(url);
+    private async resolvePostedUrl(
+        page: any,
+        job: BackendJobMessage,
+        postUrlsBeforeSubmit: Iterable<string> | null
+    ): Promise<string> {
+        if (job.type !== "FACEBOOK_POST") {
+            return job.targetUrl;
+        }
+        if (!postUrlsBeforeSubmit) {
+            return job.targetUrl;
+        }
+        const hrefs = await this.collectFacebookPostUrls(page);
+        const selected = selectNewFacebookPostUrl({
+            currentUrl: page.url(),
+            hrefs,
+            baselineUrls: postUrlsBeforeSubmit,
+            targetUrl: job.targetUrl
+        });
+        if (looksLikeFacebookPostUrl(normalizeFacebookPostUrl(selected))) {
+            return selected;
+        }
+
+        const navigatedUrl = await this.openSubmittedFacebookPost(page, job);
+        return looksLikeFacebookPostUrl(normalizeFacebookPostUrl(navigatedUrl))
+            ? navigatedUrl
+            : job.targetUrl;
     }
 
-    private extractGroupIdentifier(targetUrl: string) {
-        try {
-            const parsed = new URL(targetUrl);
-            return parsed.pathname.match(/^\/groups\/([^/]+)/)?.[1] || null;
-        } catch {
+    private async openSubmittedFacebookPost(page: any, job: BackendJobMessage): Promise<string | null> {
+        const needle = facebookPostVerificationNeedle(job.content);
+        const groupId = extractFacebookGroupIdentifier(job.targetUrl);
+        if (!needle || !groupId) {
             return null;
         }
+
+        const clicked = await page.evaluate((expectedNeedle: string, expectedGroupId: string) => {
+            const normalize = (value: string | null | undefined) => String(value || "")
+                .normalize("NFD")
+                .replace(/[\u0300-\u036f]/g, "")
+                .replace(/[^a-z0-9]/gi, "")
+                .toLowerCase();
+            const leaves = Array.from(document.querySelectorAll("div, span"))
+                .filter(element => normalize(element.textContent).includes(expectedNeedle))
+                .sort((left, right) =>
+                    (left.textContent || "").length - (right.textContent || "").length);
+            let container: Element | null = leaves[0] || null;
+            for (let depth = 0; container && depth < 12; depth += 1) {
+                const timestamp = Array.from(container.querySelectorAll("a[href]")).find(anchor => {
+                    const target = anchor as HTMLAnchorElement;
+                    const href = target.href;
+                    return (target.textContent || "").trim().length > 10
+                        && href.includes(`/groups/${expectedGroupId}`)
+                        && href.includes("#?");
+                }) as HTMLElement | undefined;
+                if (timestamp) {
+                    timestamp.click();
+                    return true;
+                }
+                container = container.parentElement;
+            }
+            return false;
+        }, needle, groupId).catch(() => false);
+        if (!clicked) {
+            return null;
+        }
+
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+            const currentUrl = normalizeFacebookPostUrl(page.url());
+            if (currentUrl && looksLikeFacebookPostUrl(currentUrl)
+                    && currentUrl.includes(`/groups/${groupId}/`)) {
+                return currentUrl;
+            }
+            await sleepTimeout(250);
+        }
+        return null;
     }
 
     private extractResultJson(job: BackendJobMessage, results: any[]) {
@@ -621,36 +712,59 @@ export class AgentWorker {
         return "POSTED_OR_UNKNOWN";
     }
 
-    private async captureEvidence(page: any) {
-        try {
-            const domTree = await page.evaluate(collectRedactedDomSnapshot);
-            const screenshot = await page.screenshot({encoding: "base64", fullPage: false});
-            return {domTree, screenshot};
-        } catch (error) {
-            console.error("[worker] Failed to capture evidence:", error);
-            return {domTree: null, screenshot: null};
-        }
-    }
-
     private async progressJob(jobId: string, payload: any) {
-        await this.postWorker(`/api/worker/jobs/${jobId}/progress`, payload);
+        await this.sendCallback("progress", `/api/worker/jobs/${jobId}/progress`, payload);
     }
 
     private async completeJob(jobId: string, payload: any) {
-        await this.postWorker(`/api/worker/jobs/${jobId}/complete`, payload);
+        await this.sendCallback("complete", `/api/worker/jobs/${jobId}/complete`, payload);
     }
 
     private async failJob(jobId: string, payload: any) {
-        await this.postWorker(`/api/worker/jobs/${jobId}/fail`, payload);
+        await this.sendCallback("fail", `/api/worker/jobs/${jobId}/fail`, payload);
+    }
+
+    /**
+     * L-07: mọi callback job đi qua dispatcher có retry + hàng đợi bền vững.
+     * Không bao giờ ném — backend chết không được phép làm mất kết quả job.
+     */
+    private async sendCallback(kind: CallbackKind, pathname: string, payload: any) {
+        return AgentWorker.callbacks().send(kind, pathname, payload);
     }
 
     private async postWorker(pathname: string, payload: any) {
-        await axios.post(`${this.config.backendUrl}${pathname}`, payload, {
+        // Trạng thái profile là best-effort và nằm trên đường request đồng bộ của
+        // /connect-worker, nên chỉ thử 2 lượt để không treo endpoint cục bộ.
+        const result = await AgentWorker.callbacks().send("profile", pathname, payload, {maxInlineAttempts: 2});
+        if (!result.delivered) {
+            throw new Error(`WORKER_CALLBACK_FAILED:${pathname}:${result.lastError || "unknown"}`);
+        }
+    }
+
+    /** POST thô tới backend — điểm duy nhất chạm mạng, dispatcher bọc retry quanh nó. */
+    private static async rawPost(pathname: string, payload: any) {
+        // Đọc lại config mỗi lần gửi: sau khi ghép lại thiết bị (L-43) các bản ghi còn tồn
+        // trong hàng đợi phải dùng token MỚI, nếu không sẽ 401 vĩnh viễn.
+        const config = AgentWorker.singleton?.config ?? WorkerConfigStore.load();
+        if (!config?.workerToken) {
+            throw new Error("Worker chưa được pair. Hãy tạo pairing code trên HRM rồi kết nối thiết bị.");
+        }
+        await axios.post(`${config.backendUrl}${pathname}`, payload, {
             headers: {
-                Authorization: `Bearer ${this.config.workerToken}`
+                Authorization: `Bearer ${config.workerToken}`
             },
             timeout: 30000
         });
+    }
+
+    static callbacks() {
+        if (!AgentWorker.callbackDispatcher) {
+            AgentWorker.callbackDispatcher = new WorkerCallbackDispatcher({
+                post: (pathname, payload) => AgentWorker.rawPost(pathname, payload),
+                queuePath: process.env.WORKER_CALLBACK_QUEUE_PATH
+            });
+        }
+        return AgentWorker.callbackDispatcher;
     }
 
     private async reportProfileStatus() {
@@ -666,14 +780,15 @@ export class AgentWorker {
             profileReady: hasCookies,
             message
         });
-        const profileKey = (process.env.WORKER_PROFILE_KEY || "").trim();
-        if (profileKey) {
-            await this.postWorker("/api/worker/profiles/status", {
-                profileKey,
-                status: hasCookies ? "READY" : "LOGIN_REQUIRED",
-                message
-            });
-        }
+        // Luôn báo trạng thái theo profileKey, kể cả khi WORKER_PROFILE_KEY không được đặt.
+        // Trước đây nhánh này bị bỏ qua với cấu hình mặc định, khiến bản ghi WorkerProfile
+        // kẹt LOGIN_REQUIRED vĩnh viễn và chặn toàn bộ luồng chiến dịch.
+        const profileKey = (process.env.WORKER_PROFILE_KEY || "").trim() || DEFAULT_PROFILE_KEY;
+        await this.postWorker("/api/worker/profiles/status", {
+            profileKey,
+            status: hasCookies ? "READY" : "LOGIN_REQUIRED",
+            message
+        });
     }
 
     private send(payload: any) {
@@ -687,17 +802,5 @@ export class AgentWorker {
         const wsUrl = wsBase.replace(/^http:\/\//, "ws://").replace(/^https:\/\//, "wss://");
         const separator = wsUrl.includes("?") ? "&" : "?";
         return `${wsUrl}${separator}token=${encodeURIComponent(this.config.workerToken)}`;
-    }
-
-    private deleteChromeLocks(userDataDir = WORKER_DATA_DIR) {
-        for (const lockName of ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-            const lockPath = path.join(userDataDir, lockName);
-            try {
-                if (fs.existsSync(lockPath)) {
-                    fs.unlinkSync(lockPath);
-                }
-            } catch (_) {
-            }
-        }
     }
 }
